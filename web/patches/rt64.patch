@@ -1,28 +1,39 @@
 diff --git a/src/hle/rt64_application.h b/src/hle/rt64_application.h
 --- a/src/hle/rt64_application.h
 +++ b/src/hle/rt64_application.h
-@@ -90,6 +90,11 @@
+@@ -4,6 +4,8 @@
+ 
+ #pragma once
+ 
++#include <chrono>
++#include <optional>
+ #include <sstream>
+ #include <filesystem>
+ 
+@@ -90,6 +92,11 @@ namespace RT64 {
  
              void (*checkInterrupts)();
  
 +            // Optional: tells the game a list's RDP work is done before RT64 has recorded and submitted its workload, so
-+            // the game goes on meanwhile (State::fullSync(), with render to RAM's late copy). Called on the thread that
-+            // processes the list, once RDRAM holds nothing more RT64 reads for it.
++            // the game goes on meanwhile (State::fullSync(), with render to RAM off or its late copy). Called on the thread
++            // that processes the list, once RDRAM holds nothing more RT64 reads for it.
 +            void (*rdpDone)() = nullptr;
 +
              VI decodeVI() const;
          };
  
-@@ -136,6 +141,8 @@
+@@ -136,6 +143,10 @@ namespace RT64 {
          std::atomic<bool> debuggerPaused;
          uint64_t frameCounter;
          uint32_t threadsAvailable;
 +        uint32_t setupThreadId = 0;
 +        bool replacingDevice = false;
++        // When replaceLostDevice() last set up a device in place of a lost one; nothing until it first does.
++        std::optional<std::chrono::steady_clock::time_point> lostDeviceReplacedTime;
          ProfilingTimer dlApiProfiler = ProfilingTimer(120);
          ProfilingTimer screenApiProfiler = ProfilingTimer(120);
  
-@@ -157,9 +164,15 @@
+@@ -157,9 +168,14 @@ namespace RT64 {
          void processDisplayLists(uint8_t *memory, uint32_t dlStartAddress, uint32_t dlEndAddress, bool isHLE);
          void updateScreen();
          void setPaused(bool paused);
@@ -32,12 +43,874 @@ diff --git a/src/hle/rt64_application.h b/src/hle/rt64_application.h
          void destroyShaderCache();
          void updateMultisampling();
          void end();
-+#   if defined(__EMSCRIPTEN__)
 +        void replaceLostDevice();
-+#   endif
++        [[noreturn]] void endForLostDevice(const char *reason);
          bool loadConfiguration();
          bool saveConfiguration();
          bool checkDirectoryCreated(const std::filesystem::path &path);
+diff --git a/src/hle/rt64_present_queue.cpp b/src/hle/rt64_present_queue.cpp
+--- a/src/hle/rt64_present_queue.cpp
++++ b/src/hle/rt64_present_queue.cpp
+@@ -7,8 +7,21 @@
+ #include "common/rt64_thread.h"
+ #include "rhi/rt64_render_hooks.h"
+ 
++#if defined(__EMSCRIPTEN__)
++#   include <emscripten.h>
++#endif
++
+ #include "rt64_workload_queue.h"
+ 
++#if defined(_WIN32)
++#   ifndef NOMINMAX
++#       define NOMINMAX
++#   endif
++#   include <windows.h>
++#   include <dwmapi.h>
++#   pragma comment(lib, "dwmapi.lib")
++#endif
++
+ // ---- BAR: headless internal-render screenshot (env-gated, zero cost unless enabled). Captures the
+ // PRESENTED swapchain image via a GPU readback and writes a PNG — no window-manager capture, no focus
+ // stealing. Trigger: create the file named by env RT64_SHOT_TRIGGER; the next present copies the frame,
+@@ -119,6 +132,12 @@ namespace RT64 {
+     }
+ 
+     void PresentQueue::advanceToNextPresent() {
++        // For present-stats, when the present was queued: before the stall below, which waits only while the present
++        // thread is the whole queue behind.
++        if (presentStats) {
++            presentQueued[writeCursor] = Timer::current();
++        }
++
+         int nextWriteCursor = (writeCursor + 1) % presents.size();
+ 
+         // Stall the thread until the barrier is lifted if we're trying to write on a present being used by the GPU.
+@@ -171,6 +190,15 @@ namespace RT64 {
+ 
+         viRenderer = std::make_unique<VIRenderer>();
+ 
++#   if defined(__EMSCRIPTEN__)
++        // A page opened with ?uncapped measures how many presents a second it can make: plume reports the display's rate
++        // as the query's (360), the frames are interpolated to it, and none are paced (pace()), so that what the GPU
++        // and the browser can take is what is presented. The interpolated frames take turns in 8 color targets of the
++        // game's framebuffer at the output's scale (WorkloadQueue's InterpolatedTargetSlots), 0.25-0.55 GB at 3840x2000.
++        uncapped = MAIN_THREAD_EM_ASM_INT({ return new URLSearchParams(location.search).has('uncapped') ? 1 : 0; }) != 0;
++        presentStats = MAIN_THREAD_EM_ASM_INT({ return new URLSearchParams(location.search).has('present-stats') ? 1 : 0; }) != 0;
++#   endif
++
+         presentThreadRunning = true;
+         presentThread = new std::thread(&PresentQueue::threadLoop, this);
+     }
+@@ -182,25 +210,38 @@ namespace RT64 {
+         hlslpp::float2 resolutionScale;
+         EnhancementConfiguration::Presentation::Mode presentationMode;
+         bool removeBlackBorders;
++        bool newestFrameFirst;
+         UserConfiguration::RefreshRate refreshRate;
+         UserConfiguration::Filtering filtering;
+         UserConfiguration::DivotFilter divotMode;
+         UserConfiguration::PresentFillMode fillMode;
+         uint32_t viOriginalRate;
+         uint32_t targetRate;
++        uint32_t swapChainRate;
+         {
+             std::scoped_lock<std::mutex> configurationLock(ext.sharedResources->configurationMutex);
+             resolutionScale = ext.sharedResources->resolutionScale;
+             presentationMode = ext.sharedResources->enhancementConfig.presentation.mode;
+             removeBlackBorders = ext.sharedResources->enhancementConfig.presentation.removeBlackBorders;
++            newestFrameFirst = ext.sharedResources->enhancementConfig.presentation.newestFrameFirst;
+             refreshRate = ext.sharedResources->userConfig.refreshRate;
+             filtering = ext.sharedResources->userConfig.filtering;
+             divotMode = ext.sharedResources->userConfig.divotFilter;
+             fillMode = ext.sharedResources->userConfig.presentFillMode;
+             viOriginalRate = ext.sharedResources->viOriginalRate;
+             targetRate = ext.sharedResources->targetRate;
++            swapChainRate = ext.sharedResources->swapChainRate;
+         }
+ 
++        // Presents are paced to a lower rate while the GPU can't keep up (pace()).
++        const uint32_t pacedRate = ext.sharedResources->pacedRate;
++        if ((pacedRate > 0) && (pacedRate < targetRate)) {
++            targetRate = pacedRate;
++        }
++
++        // The rows of the shown framebuffer before the VI's origin, which the VI renderer draws as the origin's row.
++        uint32_t rowsBeforeOrigin = 0;
++
+         RenderTarget *colorTarget = nullptr;
+ 
+         // BAR film roll: when the VI origin lies inside a known framebuffer (BAR's menu transition pans
+@@ -212,8 +253,18 @@ namespace RT64 {
+         uint32_t barRollRowOffset = 0;
+         uint32_t barRollNativeHeight = 0;
+         int32_t framesToPresent = 1;
++        bool shownAgain = false;
+         bool lockedWorkloadMutex = false;
++#   if RT64_GAME_FRAME_WORKLOADS
++        // The counters are taken under the lock the workload thread switches them under, and held until this present ends
++        // (InterpolatedFrameCounters::inUse).
++        ext.sharedResources->interpolatedMutex.lock();
++#   endif
+         InterpolatedFrameCounters &frameCounters = ext.sharedResources->interpolatedFrames[ext.sharedResources->interpolatedFramesIndex];
++#   if RT64_GAME_FRAME_WORKLOADS
++        frameCounters.inUse = true;
++        ext.sharedResources->interpolatedMutex.unlock();
++#   endif
+ 
+         // TODO: There's a possible race condition interactions that can happen while the workload
+         // queue is rendering extra frames and the present event is processed while it's generating
+@@ -238,6 +289,11 @@ namespace RT64 {
+             Framebuffer *viFb = nullptr;
+             if (!viewRDRAM) {
+                 viFb = fbManager.find(present.screenVI.fbAddress());
++
++                // Where the estimate a row before the origin finds none, the framebuffer at the origin is the one shown
++                // (FramebufferManager::shownAddress()). Taken on a line of its own, off the one Jet Force Gemini's page
++                // patches around.
++                viFb = (viFb != nullptr) ? viFb : fbManager.find(fbManager.shownAddress(present.screenVI));
+             }
+ 
+             Framebuffer *presentFb = viFb;
+@@ -273,11 +329,19 @@ namespace RT64 {
+                     if (!present.debuggerFramebuffer.view && (presentationMode == EnhancementConfiguration::Presentation::Mode::SkipBuffering)) {
+                         for (size_t h = 0; h < viHistory.history.size(); h++) {
+                             const VIHistory::Present &entry = viHistory.history[h];
+-                            if ((colorFb->addressStart == entry.vi.fbAddress()) && (colorFb->width == entry.fbWidth) && (colorFb->siz == entry.vi.fbSiz()) && entry.vi.compatibleWith(present.screenVI)) {
++                            if ((colorFb->addressStart == fbManager.shownAddress(entry.vi)) &&(colorFb->width == entry.fbWidth) && (colorFb->siz == entry.vi.fbSiz()) && entry.vi.compatibleWith(present.screenVI)) {
+                                 presentFb = colorFb;
+                                 break;
+                             }
+                         }
++
++                        // The framebuffer the frame shows (colorImageShownAddress) is shown where the last three VIs miss it,
++                        // not an earlier color image of the frame's that they hold: Mario Golf's course alone, drawn into the
++                        // framebuffer it showed two frames before as it turned a putt's aim from two framebuffers to a third.
++                        if ((ext.sharedResources->colorImageShownAddress != 0) && (colorFb != presentFb) &&
++                            (colorFb->addressStart == ext.sharedResources->colorImageShownAddress)) {
++                            presentFb = colorFb;
++                        }
+                     }
+ 
+                     // Present early (or games that behave like it) will make it so that the presented image is a color image
+@@ -290,7 +354,24 @@ namespace RT64 {
+                 }
+ 
+                 if (presentFb->interpolationEnabled) {
+-                    framesToPresent = frameCounters.count;
++                    // A frame whose frames a present has shown is shown again by none (InterpolatedFrameCounters::shown).
++                    {
++                        std::scoped_lock<std::mutex> interpolatedLock(ext.sharedResources->interpolatedMutex);
++                        shownAgain = (frameCounters.count > 1) && frameCounters.shown;
++                    }
++
++                    // The workload thread resizes the manager's targets as it draws (RenderTarget::resize() frees their
++                    // textures), so where this frame's own target is the first one drawn (without MSAA, or with nothing
++                    // interpolated) it is held as for a frame with none interpolated, and let go once that frame is drawn,
++                    // before an interpolated frame is waited for, which that thread draws holding it. Unheld, a resize as
++                    // Turok's page let its game go after the boot shaders freed the textures the present had just taken,
++                    // and Firefox stopped on a call through the freed texture's wrapper.
++                    if (!shownAgain && ((frameCounters.count == 1) || (!usingMSAA && (frameCounters.count > 1)))) {
++                        lockedWorkloadMutex = true;
++                        ext.sharedResources->workloadMutex.lock();
++                    }
++
++                    framesToPresent = shownAgain ? 0 : frameCounters.count;
+                 }
+                 else {
+                     lockedWorkloadMutex = true;
+@@ -318,6 +399,9 @@ namespace RT64 {
+                 if (!present.paused && (viHistory.top().vi != present.screenVI)) {
+                     viHistory.pushVI(present.screenVI, viFb->width);
+                 }
++
++                // A framebuffer the game drew is laid out as the one at the VI, a framebuffer the debugger shows is shown whole.
++                rowsBeforeOrigin = present.debuggerFramebuffer.view ? 0 : present.screenVI.rowsBeforeOrigin(viFb->addressStart);
+             }
+             else {
+                 uint32_t fbAddress = present.screenVI.fbAddress();
+@@ -430,6 +514,7 @@ namespace RT64 {
+                 colorTarget->downsampleMultiplier = 1;
+ 
+                 scratchFb.nativeTarget.resetBufferHistory();
++                rowsBeforeOrigin = present.screenVI.rowsBeforeOrigin(fbAddress);
+ 
+                 {
+                     RenderWorkerExecution workerExecution(ext.presentGraphicsWorker);
+@@ -451,6 +536,21 @@ namespace RT64 {
+             }
+         }
+ 
++#   if !defined(__EMSCRIPTEN__)
++        // With newestFrameFirst, a present after the game frame's first is drawn after its wait, so it goes out its draw
++        // later than the refresh it waited for. The next refresh is a period after that one, not after the present, or
++        // every period would be the draw longer: at 120 Hz 8.5 ms with a draw of 0.2 ms, and 12.5 with one of 4. A present
++        // a whole period past its refresh starts the refreshes from itself, and so does a game frame's first, which keeps
++        // them in step with the game's swaps.
++        Timestamp refreshWaited;
++        const auto countFromRefresh = [&]() {
++            if ((refreshWaited != Timestamp()) && (presentTimestamp >= refreshWaited) &&
++                ((presentTimestamp - refreshWaited) < std::chrono::nanoseconds(1'000'000'000 / targetRate))) {
++                presentTimestamp = refreshWaited;
++            }
++        };
++#   endif
++
+         // Create the framebuffers if necessary.
+         if (swapChainFramebuffers.empty()) {
+             uint32_t textureCount = ext.swapChain->getTextureCount();
+@@ -466,6 +566,7 @@ namespace RT64 {
+             if ((framesToPresent > 1) && (usingMSAA || (i > 0))) {
+                 // Stall until the interpolated color target is available.
+                 const uint32_t targetIndex = usingMSAA ? i : (i - 1);
++                PhaseTimer phaseTimer(this, PhaseInterpolated);
+                 std::unique_lock<std::mutex> interpolatedLock(ext.sharedResources->interpolatedMutex);
+                 ext.sharedResources->interpolatedCondition.wait(interpolatedLock, [&]() {
+                     return (frameCounters.available > targetIndex) || ((frameCounters.available == targetIndex) && frameCounters.skipped);
+@@ -477,12 +578,63 @@ namespace RT64 {
+                     frameCountersNextPresented = frameCounters.count;
+                 }
+                 else {
++#               if !defined(__EMSCRIPTEN__)
++                    // With newestFrameFirst, each present after this game frame's first waits for its refresh before it is
++                    // drawn, not after, and gives way to a newer game frame drawn by then: the rest of this frame's presents
++                    // are skipped. A newer frame queued but still being drawn is waited for, up to 4 ms (about a quarter of
++                    // a 60 Hz display's period, so one drawn later goes a period on): the refreshes run a period apart from
++                    // the present that started them, which the game's swap woke, so each came just as the next swap did, a
++                    // little before that frame was drawn, and without the wait every frame would wait a period more. The
++                    // presents queued after this one are this frame's again (a VI that shows it once more) until one of a
++                    // newer workload.
++                    if (newestFrameFirst && (i > 0)) {
++                        enum NewerFrame { NoNewer, NewerQueued, NewerDrawn };
++                        auto newerFrame = [&]() {
++                            const std::scoped_lock cursorLock(cursorMutex);
++                            for (int c = threadCursor; c != writeCursor; c = (c + 1) % int(presents.size())) {
++                                if (presents[c].drawnWorkloadId > present.drawnWorkloadId) {
++                                    return ext.workloadQueue->isWorkloadDone(presents[c].drawnWorkloadId) ? NewerDrawn : NewerQueued;
++                                }
++                            }
++
++                            return NoNewer;
++                        };
++
++                        interpolatedLock.unlock();
++                        if ((presentTimestamp != Timestamp()) && (targetRate > 0) && (targetRate > viOriginalRate)) {
++                            PhaseTimer sleepTimer(this, PhaseSleep);
++                            countFromRefresh();
++                            refreshWaited = presentTimestamp + std::chrono::nanoseconds(1'000'000'000 / targetRate);
++                            Timer::preciseSleepUntil(refreshWaited);
++                        }
++
++                        NewerFrame newer = newerFrame();
++                        if (newer == NewerQueued) {
++                            PhaseTimer workloadTimer(this, PhaseWorkload);
++                            const Timestamp drawnBy = Timer::current() + std::chrono::microseconds(4000);
++                            while ((newer == NewerQueued) && (Timer::current() < drawnBy)) {
++                                Timer::preciseSleepUntil(Timer::current() + std::chrono::microseconds(100));
++                                newer = newerFrame();
++                            }
++                        }
++
++                        interpolatedLock.lock();
++                        if (newer == NewerDrawn) {
++                            frameCounters.presented = frameCounters.count;
++                            frameCounters.shown = true;
++                            interpolatedLock.unlock();
++                            ext.sharedResources->interpolatedCondition.notify_all();
++                            break;
++                        }
++                    }
++#               endif
+                     frameCountersNextPresented = frameCounters.presented + 1;
+                 }
+ 
+                 if (i < framesToPresent) {
+                     uint32_t targetIndex = usingMSAA ? i : (i - 1);
+-                    colorTarget = ext.sharedResources->interpolatedColorTargets[targetIndex].get();
++                    const auto &interpolatedTargets = ext.sharedResources->interpolatedColorTargets;
++                    colorTarget = interpolatedTargets[targetIndex % interpolatedTargets.size()].get();
+                 }
+                 else {
+                     colorTarget = nullptr;
+@@ -494,7 +646,9 @@ namespace RT64 {
+ 
+             uint32_t swapChainIndex = 0;
+             const bool presentFrame = (i < framesToPresent) && swapChainValid;
++            std::optional<PhaseTimer> drawTimer;
+             if (presentFrame) {
++                drawTimer.emplace(this, PhaseDraw);
+                 swapChainValid = ext.swapChain->acquireTexture(acquiredSemaphore.get(), &swapChainIndex);
+             }
+ 
+@@ -508,6 +662,7 @@ namespace RT64 {
+                 
+                 VIRenderer::RenderParams renderParams;
+                 if (colorTarget != nullptr) {
++                    renderParams.rowsBeforeOrigin = rowsBeforeOrigin;
+                     renderParams.device = ext.device;
+                     renderParams.commandList = commandList;
+                     renderParams.swapChain = ext.swapChain;
+@@ -608,6 +763,18 @@ namespace RT64 {
+                     drawHook(commandList, swapChainFramebuffer);
+                 }
+ 
++                // RT64_FRAME_DUMP: the frame shown, read back for a test (rt64_frame_dump.h).
++                if (FrameDump *frameDump = FrameDump::get()) {
++                    // The color image's address of the framebuffer colorTarget holds: the one its key named for the game's
++                    // own frame (the framebuffer the present took, or the VI's origin where RDRAM is shown), and the
++                    // interpolation target's for a frame between, whose kept targets are named by the first they held.
++                    const bool between = (framesToPresent > 1) && (usingMSAA || (i > 0));
++                    const uint32_t shownAddress = (colorTarget == nullptr) ? 0 :
++                        (between ? frameCounters.interpolationAddress : colorTarget->addressForName);
++                    frameDump->readback(renderParams, present.presentId, uint32_t(i), uint32_t(framesToPresent), frameCounters.workloadId,
++                        shownAddress);
++                }
++
+                 {
+                     const std::scoped_lock lock(inspectorMutex);
+                     if (inspector != nullptr) {
+@@ -651,6 +818,7 @@ namespace RT64 {
+                 }
+             }
+ 
++            drawTimer.reset();
+             if (lockedWorkloadMutex) {
+                 ext.sharedResources->workloadMutex.unlock();
+                 lockedWorkloadMutex = false;
+@@ -660,6 +828,7 @@ namespace RT64 {
+                 {
+                     std::unique_lock<std::mutex> interpolatedLock(ext.sharedResources->interpolatedMutex);
+                     frameCounters.presented = frameCountersNextPresented;
++                    frameCounters.shown = frameCounters.shown || (frameCountersNextPresented >= frameCounters.count);
+                 }
+ 
+                 ext.sharedResources->interpolatedCondition.notify_all();
+@@ -673,21 +842,191 @@ namespace RT64 {
+             if (presentFrame && swapChainValid) {
+                 // Wait until the approximate time the next present should be at the current intended rate.
+                 if ((presentTimestamp != Timestamp()) && (targetRate > 0) && (targetRate > viOriginalRate)) {
++#               if defined(__EMSCRIPTEN__)
++                    // On a fixed timeline: each present's slot is one period after the last one's, not after the moment
++                    // it went out, so the time spent past a slot (the sleep waking on the browser's timer, wait()'s trip
++                    // to the page's thread) isn't added to every period. In Chrome the pages of games below the
++                    // display's rate presented every 18 ms, 55.6 a second, where those at its rate, which never sleep
++                    // here, presented 60. A present a whole period past its slot or more starts the slots from itself.
++                    // Where the swap chain learns of the display's frames as they come (WebGPU), it sleeps: until a
++                    // frame where timed waits end late, else until the slot, woken by the frames and spun from the last
++                    // (plume-web e16e003: this thread's 100 us sleeps in Chrome now and then took a tick).
++                    const auto presentPeriod = std::chrono::nanoseconds(1'000'000'000 / targetRate);
++                    if ((presentSlot == Timestamp()) || ((presentTimestamp - presentSlot) >= presentPeriod)) {
++                        presentSlot = presentTimestamp;
++                    }
++
++                    presentSlot += presentPeriod;
++                    const bool slotAhead = presentStats && (presentSlot > Timer::current());
++                    {
++                        PhaseTimer phaseTimer(this, PhaseSleep);
++                        if (!ext.swapChain->sleepUntil(std::chrono::steady_clock::now() + (presentSlot - Timer::current()))) {
++                            Timer::preciseSleepUntil(presentSlot);
++                        }
++                    }
++
++                    // Only a sleep that had a slot to wait for woke past it: one already past (after a stall) didn't sleep.
++                    if (slotAhead) {
++                        busyLateMicro += std::max(Timer::deltaMicroseconds(presentSlot, Timer::current()), int64_t(0));
++                    }
++#               else
+                     Timer::preciseSleepUntil(presentTimestamp + std::chrono::nanoseconds(1'000'000'000 / targetRate));
++#               endif
+                 }
++#           if defined(__EMSCRIPTEN__)
++                else {
++                    presentSlot = Timestamp();
++                }
++#           else
++                // At the game's own rate, on a display at least half again as fast.
++                if ((targetRate == 0) && (viOriginalRate > 0) && ((swapChainRate * 2) >= (viOriginalRate * 3))) {
++                    PhaseTimer phaseTimer(this, PhaseSleep);
++                    waitForOriginalSlot(viOriginalRate, swapChainRate);
++                }
++                else {
++                    presentSlot = Timestamp();
++                }
++#           endif
+ 
+                 if (presentWaitEnabled) {
++                    PhaseTimer phaseTimer(this, PhaseWait);
+                     ext.swapChain->wait();
+                 }
+ 
+                 RenderCommandSemaphore *waitSemaphore = drawSemaphores[swapChainIndex].get();
++#           if defined(__EMSCRIPTEN__)
++                pacingShown++;
++#           endif
+                 presentTimestamp = Timer::current();
++                PhaseTimer phaseTimer(this, PhasePresent);
+                 swapChainValid = ext.swapChain->present(swapChainIndex, &waitSemaphore, 1);
+                 presentProfiler.logAndRestart();
+             }
+         }
++
++#   if !defined(__EMSCRIPTEN__)
++        countFromRefresh();
++#   endif
++
++        if (shownAgain) {
++            notifyPresentId(present);
++        }
++
++#   if RT64_GAME_FRAME_WORKLOADS
++        {
++            std::scoped_lock<std::mutex> interpolatedLock(ext.sharedResources->interpolatedMutex);
++            frameCounters.inUse = false;
++        }
++
++        ext.sharedResources->interpolatedCondition.notify_all();
++#   endif
++    }
++
++#if !defined(__EMSCRIPTEN__)
++    // The display's refreshes as the compositor times them (DWM, as the swap chain is windowed): when one is, and their
++    // period. False where it can't tell, or where its period isn't the swap chain's rate (another display's).
++    static bool compositorRefresh(uint32_t swapChainRate, Timestamp &vblank, std::chrono::nanoseconds &period) {
++#   if defined(_WIN32)
++        if (swapChainRate == 0) {
++            return false;
++        }
++
++        DWM_TIMING_INFO info = {};
++        info.cbSize = sizeof(info);
++        LARGE_INTEGER frequency, counter;
++        if (FAILED(DwmGetCompositionTimingInfo(nullptr, &info)) || (info.qpcRefreshPeriod == 0) || !QueryPerformanceFrequency(&frequency) || !QueryPerformanceCounter(&counter)) {
++            return false;
++        }
++
++        const Timestamp now = Timer::current();
++        const int64_t f = frequency.QuadPart;
++        auto toNanoseconds = [f](int64_t ticks) {
++            return std::chrono::nanoseconds((ticks / f) * 1'000'000'000LL + ((ticks % f) * 1'000'000'000LL) / f);
++        };
++
++        period = toNanoseconds(int64_t(info.qpcRefreshPeriod));
++        const std::chrono::nanoseconds expected(1'000'000'000LL / swapChainRate);
++        if ((period < (expected * 49 / 50)) || (period > (expected * 51 / 50))) {
++            return false;
++        }
++
++        vblank = now + std::chrono::duration_cast<Timestamp::duration>(toNanoseconds(int64_t(info.qpcVBlank) - counter.QuadPart));
++        return true;
++#   else
++        (void)(swapChainRate);
++        (void)(vblank);
++        (void)(period);
++        return false;
++#   endif
+     }
+ 
++    // At the game's own rate (Framerate Original) nothing else spaces the presents: each went out as soon as its frame
++    // was drawn, and the display showed it from its next refresh, so a frame drawn a few ms sooner or later than the one
++    // before could reach a refresh sooner or later too. Excitebike 64, 30 frames a second at 120 Hz and 4K, showed 27-155
++    // frames of a race's first 25 s for 5 refreshes, each beside one shown for 3, where each should get 4.
++    // So each present waits for its slot, a game frame after the last one's. The slots run behind the frames by a margin,
++    // and a frame drawn after its slot moves them to the margin after itself. Where the compositor says when the display
++    // refreshes, each slot is then moved to the middle of a refresh, never before its frame is drawn: a present half a
++    // refresh from either edge makes the same refresh whatever the few ms its wake and the present itself take, and a
++    // slot moved after a late frame stays a whole number of refreshes from the ones before.
++    // Drawing a frame takes longer now and then (in Excitebike's race at 4K, about one frame in a hundred was drawn
++    // 10-15 ms after the others' pace, now and then 35), so the slots stay where a late frame moved them, and the frames
++    // after it wait that much longer: moved back at the next frame, as they were, each late frame was a refresh too long
++    // beside one a refresh too short, and the next one late again. Only a frame more than LongSpare before its slot
++    // moves them back at once (the game's rate isn't the one it reports), and once every frame of the last
++    // OriginalSlotWindow (2 s at 30) has waited longer than MaxSpare (on the refreshes, a refresh more), they move
++    // earlier (on the refreshes, by whole ones), so a slow stretch's delay isn't kept.
++    void PresentQueue::waitForOriginalSlot(uint32_t originalRate, uint32_t swapChainRate) {
++        using namespace std::chrono_literals;
++        constexpr std::chrono::nanoseconds Margin = 2ms;
++        constexpr std::chrono::nanoseconds MaxSpare = 4ms;
++        constexpr uint32_t OriginalSlotWindow = 60;
++        const std::chrono::nanoseconds period(1'000'000'000 / originalRate);
++        const std::chrono::nanoseconds LongSpare = period * 3 / 4;
++        const Timestamp drawn = Timer::current();
++        const std::chrono::nanoseconds spare = std::chrono::duration_cast<std::chrono::nanoseconds>((presentSlot + period) - drawn);
++        if ((presentSlot == Timestamp()) || (spare <= 0ns) || (spare > LongSpare)) {
++            presentSlot = drawn + Margin;
++            originalSlotCount = 0;
++        }
++        else {
++            presentSlot += period;
++            originalSlotSpare = (originalSlotCount == 0) ? spare : std::min(originalSlotSpare, spare);
++            originalSlotCount++;
++        }
++
++        Timestamp vblank;
++        std::chrono::nanoseconds refresh(0);
++        const bool onRefreshes = compositorRefresh(swapChainRate, vblank, refresh);
++        if (onRefreshes) {
++            const int64_t r = refresh.count();
++            const int64_t phase = ((std::chrono::duration_cast<std::chrono::nanoseconds>(presentSlot - vblank).count() % r) + r) % r;
++            int64_t shift = (r / 2) - phase;
++            if ((presentSlot + std::chrono::nanoseconds(shift)) < drawn) {
++                shift += r;
++            }
++
++            presentSlot += std::chrono::duration_cast<Timestamp::duration>(std::chrono::nanoseconds(shift));
++        }
++
++        Timer::preciseSleepUntil(presentSlot);
++
++        if (originalSlotCount >= OriginalSlotWindow) {
++            if (onRefreshes) {
++                const std::chrono::nanoseconds gain = originalSlotSpare - Margin;
++                if ((originalSlotSpare > (MaxSpare + refresh)) && (gain >= refresh)) {
++                    presentSlot -= std::chrono::duration_cast<Timestamp::duration>(refresh * (gain / refresh));
++                }
++            }
++            else if (originalSlotSpare > MaxSpare) {
++                presentSlot -= std::chrono::duration_cast<Timestamp::duration>(originalSlotSpare - Margin);
++            }
++
++            originalSlotCount = 0;
++        }
++    }
++#endif
++
+     void PresentQueue::skipInterpolation() {
+         {
+             std::unique_lock<std::mutex> interpolatedLock(ext.sharedResources->interpolatedMutex);
+@@ -698,6 +1037,205 @@ namespace RT64 {
+         ext.sharedResources->interpolatedCondition.notify_all();
+     }
+ 
++    // Frames interpolated to the display's rate are drawn for evenly spaced moments, so motion looks even only if each
++    // is presented. When the GPU can't keep up, a game frame whose present is still waiting behind the next one is
++    // dropped whole, and the rest get one, two or three presents: some frames shown three times, some never. That
++    // happens in Chrome and Firefox alike on a laptop's integrated graphics. So while frames are being dropped (one
++    // present in ten or more over 2 s, 4 at least), each game frame gets fewer presents, a number that divides the
++    // display's rate evenly (a 30 fps game on a 60 Hz display: 1, at 30 a second), and a while later it tries the
++    // number above again: after 10 s, twice as long each time it falls straight back (2 min at most). The number is
++    // kept, not the rate, since a game's own rate moves (Banjo-Kazooie's between 20 and 30). A present dropped now and
++    // then is not the GPU falling behind: a pipeline built behind the game (Chrome) drops one every second or two, and
++    // counting those (2 in a second) held GoldenEye's cast credits, 8-12 game frames a second, at one present a frame
++    // for 10-30 s. Nor is a burst of a few: presents stop while the game waits for prebuilt shaders, come through at once
++    // after, and the GPU is busy for a moment with what it was given, so drops are counted over a whole 2 s of presents,
++    // never fewer: judged on the first few dozen after a wait, or after a try of the number above (which starts the count
++    // again), 4 dropped were enough, and Donkey Kong 64 in Firefox went to 30 presents a second right after its boot's
++    // wait and stayed there for 70 s, each try falling straight back. And the count starts again a second after any such
++    // wait ends: a wait shorter than 2 s left presents from before it in the count beside the burst after it, and
++    // Banjo-Kazooie in Chrome went to 30 a second 0.4 s after its 1.5 s wait, for 10 s. A game at about the display's
++    // rate (a launcher's 60 on a 59-61 Hz display) has nothing to be paced to, and its drops while a page loads aren't
++    // counted either. Nor is a page opened with ?uncapped paced, which drops presents by design. Nor are presents counted
++    // while the page is hidden, when none is presented (below), or for a second after, as after a wait: a hidden page's
++    // presents dropped while the browser held its present callbacks (plume's isHidden()), and Mario Kart 64's page on a
++    // 240 Hz display went from 114 presents a second to 60 while hidden, each try of the number above falling straight
++    // back and doubling the time to the next, so it stayed at 60 for 80 s after the tab came back. Nor are presents
++    // dropped while the presents before them went out on their slots: the GPU kept up, and presents were only queued
++    // sooner than the slots their game frames were given, which fewer presents a frame shows no more evenly. So drops
++    // count only while fewer than 95% of the presents the window's rate makes went out in it. Dinosaur Planet's page,
++    // in the CloudRunner flight, queued 45 presents a second for 30 game frames, with the GPU 2% busy, and stayed at
++    // one present a game frame (45 a second, 240 at the display's rate) for the last 65 s of a play: at each try of
++    // the number above it dropped a present in ten or more while the present thread slept until every slot.
++    // A page opened with ?present-stats prints where the present thread's time went before each present it drops
++    // (reportDroppedPresent()).
++    void PresentQueue::pace(bool presentDropped) {
++        const uint32_t targetRate = ext.sharedResources->targetRate;
++        const uint32_t originalRate = ext.sharedResources->viOriginalRate;
++        auto setPacedRate = [&](uint32_t pacedRate) {
++            if ((pacedRate == 0) != (ext.sharedResources->pacedRate == 0)) {
++                const char *what = (pacedRate > 0) ? "paced to the game's frames while the GPU falls behind" : "back at the display's rate";
++                printf("RT64: presents %s (the game at %u frames a second)\n", what, originalRate);
++            }
++
++            ext.sharedResources->pacedRate = pacedRate;
++        };
++
++        // Whether a number of presents a game frame is fewer than the display's rate gives it (by more than 5%), and
++        // whether it is spaced evenly on the display: the display's rate a whole multiple of the presents' (within 5%,
++        // for a 59 Hz display), or one a frame.
++        auto isFewer = [&](uint32_t multiple) {
++            return (multiple * originalRate * 20) < (targetRate * 19);
++        };
++
++        if (uncapped || (targetRate == 0) || (originalRate == 0) || !isFewer(1)) {
++            pacingMultiple = 0;
++            pacingPresents.clear();
++            pacingDropped = 0;
++            setPacedRate(0);
++            return;
++        }
++
++        auto isEven = [&](uint32_t multiple) {
++            const uint32_t rate = multiple * originalRate;
++            const uint32_t whole = (targetRate + rate / 2) / rate;
++            return (multiple == 1) || ((whole > 0) && (uint32_t(std::abs(int(targetRate) - int(whole * rate))) * 20 <= targetRate));
++        };
++
++        // The most presents a game frame can get that are fewer and even, at most a number, or one.
++        auto pacedMultipleAtMost = [&](uint32_t multiple) {
++            while ((multiple > 1) && (!isFewer(multiple) || !isEven(multiple))) {
++                multiple--;
++            }
++
++            return std::max(multiple, 1U);
++        };
++
++        const Timestamp now = Timer::current();
++        const int64_t minRetryMicro = 10'000'000;
++        const int64_t maxRetryMicro = 120'000'000;
++        const int64_t fallBackMicro = 3'000'000;
++        if (pacingRetryMicro == 0) {
++            pacingRetryMicro = minRetryMicro;
++            pacingChanged = now;
++        }
++
++        const uint32_t prebuildWaits = ext.sharedResources->prebuildWaits;
++        if (prebuildWaits != pacingPrebuildWaits) {
++            pacingPrebuildWaits = prebuildWaits;
++            pacingWaited = now;
++        }
++
++        if (ext.swapChain->isHidden()) {
++            pacingWaited = now;
++        }
++
++        if ((pacingWaited != Timestamp()) && (Timer::deltaMicroseconds(pacingWaited, now) < 1'000'000)) {
++            pacingPresents.clear();
++            pacingDropped = 0;
++            return;
++        }
++
++        pacingPresents.push_back({ now, presentDropped, pacingShown });
++        pacingDropped += presentDropped ? 1 : 0;
++        while (Timer::deltaMicroseconds(pacingPresents.front().time, now) > 2'000'000) {
++            pacingDropped -= pacingPresents.front().dropped ? 1 : 0;
++            pacingPresents.pop_front();
++        }
++
++        // The rate presents are meant to go out at (present()'s), and whether fewer went out in the window.
++        const int64_t windowMicro = Timer::deltaMicroseconds(pacingPresents.front().time, now);
++        const uint32_t presentRate = (pacingMultiple > 0) ? std::min(pacedMultipleAtMost(pacingMultiple) * originalRate, targetRate) : targetRate;
++        const uint64_t shown = pacingShown - pacingPresents.front().shown;
++        const bool shownBehind = (shown * 1'000'000 * 20) < (uint64_t(presentRate) * uint64_t(windowMicro) * 19);
++        const bool wholeWindow = windowMicro >= 1'900'000;
++        const bool fallingBehind = wholeWindow && shownBehind && (pacingDropped >= 4) && ((pacingDropped * 10) >= pacingPresents.size());
++        const int64_t sinceChange = Timer::deltaMicroseconds(pacingChanged, now);
++        if (fallingBehind && (pacingMultiple != 1)) {
++            pacingMultiple = pacedMultipleAtMost((pacingMultiple > 0) ? (pacingMultiple - 1) : (targetRate / originalRate));
++
++            if ((pacingRaised != Timestamp()) && (Timer::deltaMicroseconds(pacingRaised, now) < fallBackMicro)) {
++                pacingRetryMicro = std::min(pacingRetryMicro * 2, maxRetryMicro);
++            }
++
++            pacingPresents.clear();
++            pacingDropped = 0;
++            pacingChanged = now;
++        }
++        else if ((pacingMultiple > 0) && (sinceChange >= pacingRetryMicro)) {
++            do {
++                pacingMultiple++;
++            } while (isFewer(pacingMultiple) && !isEven(pacingMultiple));
++
++            if (!isFewer(pacingMultiple)) {
++                pacingMultiple = 0;
++            }
++
++            pacingPresents.clear();
++            pacingDropped = 0;
++            pacingChanged = now;
++            pacingRaised = now;
++        }
++        else if ((pacingMultiple == 0) && (sinceChange >= maxRetryMicro)) {
++            pacingRetryMicro = minRetryMicro;
++        }
++
++        // The game's rate may have moved since the number was picked, so it is the even number at most that large.
++        setPacedRate((pacingMultiple > 0) ? (pacedMultipleAtMost(pacingMultiple) * originalRate) : 0);
++    }
++
++    PresentQueue::PhaseTimer::PhaseTimer(PresentQueue *queue, PresentPhase phase) : queue(queue), phase(phase) {
++        if (queue->presentStats) {
++            start = Timer::current();
++        }
++    }
++
++    PresentQueue::PhaseTimer::~PhaseTimer() {
++        if (queue->presentStats) {
++            queue->busyPhaseMicro[phase] += Timer::deltaMicroseconds(start, Timer::current());
++        }
++    }
++
++    void PresentQueue::resetBusyFrames() {
++        busyPhaseMicro.fill(0);
++        busyLateMicro = 0;
++        busyFrames = 0;
++        busyStart = Timer::current();
++    }
++
++    // With present-stats, a line for each present dropped because the next was already queued behind it (what pace()
++    // counts): how long it waited, and where the present thread's time went in the game frames since it last waited for
++    // a present or dropped one, as each frame's share: waiting for its workload, for the next interpolated frame, drawing
++    // and submitting each present, sleeping until each one's slot (and how far past the slots it woke), wait() (for
++    // fewer presents in flight, and the trips to the device thread it makes to ask), the present() calls, and the rest.
++    // The thread fell a game frame behind in those frames, so what grew in them is what dropped the present.
++    void PresentQueue::reportDroppedPresent(int droppedCursor, int nextCursor) {
++        const Timestamp now = Timer::current();
++        const double waitedMs = Timer::deltaMicroseconds(presentQueued[droppedCursor], now) / 1000.0;
++        const double nextMs = Timer::deltaMicroseconds(presentQueued[droppedCursor], presentQueued[nextCursor]) / 1000.0;
++        if (busyFrames == 0) {
++            printf("RT64: present dropped (it waited %.1f ms, the next came %.1f ms after it)\n", waitedMs, nextMs);
++        }
++        else {
++            const double frameMs = Timer::deltaMicroseconds(busyStart, now) / 1000.0 / busyFrames;
++            auto phaseMs = [&](PresentPhase phase) {
++                return busyPhaseMicro[phase] / 1000.0 / busyFrames;
++            };
++
++            double restMs = frameMs;
++            for (uint32_t p = 0; p < PhaseCount; p++) {
++                restMs -= phaseMs(PresentPhase(p));
++            }
++
++            printf("RT64: present dropped (it waited %.1f ms, the next came %.1f ms after it); the %u game frames before it "
++                "since the present thread last waited took %.1f ms each: workload %.1f, interpolated %.1f, draw %.1f, "
++                "sleep %.1f (%.1f past the slots), wait() %.1f, present() %.1f, the rest %.1f\n",
++                waitedMs, nextMs, busyFrames, frameMs, phaseMs(PhaseWorkload), phaseMs(PhaseInterpolated), phaseMs(PhaseDraw),
++                phaseMs(PhaseSleep), busyLateMicro / 1000.0 / busyFrames, phaseMs(PhaseWait), phaseMs(PhasePresent), restMs);
++        }
++
++        resetBusyFrames();
++    }
++
+     void PresentQueue::notifyPresentId(const Present &present) {
+         {
+             std::scoped_lock<std::mutex> cursorLock(presentIdMutex);
+@@ -728,12 +1266,15 @@ namespace RT64 {
+ 
+         int processCursor = -1;
+         bool skipPresent = false;
++        bool newerQueued = false;
+         uint32_t displayTimingRate = UINT32_MAX;
+         const bool displayTiming = ext.device->getCapabilities().displayTiming;
+         bool swapChainValid = !ext.swapChain->needsResize();
+         while (presentThreadRunning) {
++            bool waited = false;
+             {
+                 std::unique_lock<std::mutex> cursorLock(cursorMutex);
++                waited = (writeCursor == threadCursor);
+                 cursorCondition.wait(cursorLock, [&]() {
+                     return (writeCursor != threadCursor) || !presentThreadRunning;
+                 });
+@@ -741,7 +1282,23 @@ namespace RT64 {
+                 if (presentThreadRunning) {
+                     processCursor = threadCursor;
+                     threadCursor = (threadCursor + 1) % presents.size();
+-                    skipPresent = (writeCursor != threadCursor);
++#               if defined(__EMSCRIPTEN__)
++                    // Decided once this present's workload is done (below).
++                    newerQueued = false;
++#               else
++                    newerQueued = (writeCursor != threadCursor);
++#               endif
++                }
++            }
++
++            // present-stats: a game frame ended at each present the thread came to without waiting for it, unless the one
++            // before was dropped (a second of a burst, reported without the frames).
++            if (presentStats && (processCursor >= 0)) {
++                if (waited) {
++                    resetBusyFrames();
++                }
++                else if (!lastPresentDropped) {
++                    busyFrames++;
+                 }
+             }
+ 
+@@ -783,15 +1340,84 @@ namespace RT64 {
+                     }
+                 }
+ 
+-                skipPresent = skipPresent || ext.swapChain->isEmpty();
++                skipPresent = newerQueued || ext.swapChain->isEmpty();
++
++#           if defined(__EMSCRIPTEN__)
++                // A hidden page shows nothing, and in Chrome a present's wait could hold this thread for seconds there
++                // (plume's isHidden()), and the game behind it, whose sound broke up. So it presents nothing until shown.
++                skipPresent = skipPresent || ext.swapChain->isHidden();
++#           endif
+ 
+                 Present &present = presents[processCursor];
+-                ext.workloadQueue->waitForWorkloadId(present.workloadId);
++                {
++                    PhaseTimer phaseTimer(this, PhaseWorkload);
++                    ext.workloadQueue->waitForWorkloadId(present.drawnWorkloadId);
++                }
+ 
+                 if (!presentThreadRunning) {
+                     continue;
+                 }
+ 
++                {
++                    PhaseTimer phaseTimer(this, PhaseWorkload);
++                    // SkipBuffering shows the newest frame drawn into a framebuffer the VI has shown, as soon as its first
++                    // display frame is drawn: often the one after the VI's, a present early. So the present for the
++                    // VI's own frame can find that frame's display frames all shown, and shows nothing (shownAgain in
++                    // threadPresent()), while the next frame is still being drawn: its display frames are then shown a
++                    // present late, or never, if the frame after it starts first. With interpolation, whose display
++                    // frames fill the time to the next present, the screen held its last one for a game frame: Excitebike
++                    // 64 at 30 game frames a second, 120 Hz and a 4K target, whose frames' first display frames were drawn
++                    // 7-14 ms after they began, near when the next present came, held 40-50 ms several times a race. Such
++                    // a present waits, for at most a game frame, for the first display frame of the frame being drawn.
++                    uint32_t viOriginalRate = 0;
++                    bool skipBuffering = false;
++                    {
++                        std::scoped_lock<std::mutex> configurationLock(ext.sharedResources->configurationMutex);
++                        viOriginalRate = ext.sharedResources->viOriginalRate;
++                        skipBuffering = (ext.sharedResources->enhancementConfig.presentation.mode == EnhancementConfiguration::Presentation::Mode::SkipBuffering);
++                    }
++
++                    if (skipBuffering && (viOriginalRate > 0) && !present.debuggerFramebuffer.view) {
++                        uint64_t shownWorkloadId = 0;
++                        bool allShown = false;
++                        {
++                            std::scoped_lock<std::mutex> interpolatedLock(ext.sharedResources->interpolatedMutex);
++                            const InterpolatedFrameCounters &frameCounters = ext.sharedResources->interpolatedFrames[ext.sharedResources->interpolatedFramesIndex];
++                            shownWorkloadId = frameCounters.workloadId;
++                            allShown = (frameCounters.count > 1) && frameCounters.shown;
++                        }
++
++                        if (allShown) {
++                            ext.workloadQueue->waitForDrawingFrame(shownWorkloadId, std::chrono::microseconds(1000000 / viOriginalRate));
++                        }
++                    }
++                }
++
++#           if defined(__EMSCRIPTEN__)
++                // A present is dropped for a newer one only if the newer one's workload is done too, so it can be shown in
++                // its place now. Decided when this one was taken from the queue, before its workload, a page whose workloads
++                // end later than the game's next present comes (a phone's CPU, slowed by its heat, at a level's start) found
++                // a newer one queued each time and dropped every present: Banjo-Tooie on a Galaxy S21 went on at 15-20 game
++                // frames a second showing none, for good. Workloads end in order, so the next one is the one to look at.
++                {
++                    const std::scoped_lock cursorLock(cursorMutex);
++                    newerQueued = (writeCursor != threadCursor) && ext.workloadQueue->isWorkloadDone(presents[threadCursor].drawnWorkloadId);
++                }
++
++                skipPresent = skipPresent || newerQueued;
++#           endif
++
++                if (presentStats) {
++                    lastPresentDropped = newerQueued;
++                    if (newerQueued) {
++                        reportDroppedPresent(processCursor, threadCursor);
++                    }
++                }
++
++#           if defined(__EMSCRIPTEN__)
++                pace(skipPresent && !ext.swapChain->isEmpty());
++#           endif
++
+                 if (skipPresent) {
+                     skipInterpolation();
+                     notifyPresentId(present);
 diff --git a/src/hle/rt64_present_queue.h b/src/hle/rt64_present_queue.h
 --- a/src/hle/rt64_present_queue.h
 +++ b/src/hle/rt64_present_queue.h
@@ -52,7 +925,15 @@ diff --git a/src/hle/rt64_present_queue.h b/src/hle/rt64_present_queue.h
  #include "common/rt64_profiling_timer.h"
  #include "gui/rt64_inspector.h"
  #include "render/rt64_vi_renderer.h"
-@@ -63,6 +67,46 @@
+@@ -11,6 +15,7 @@
+ #include "rt64_application_window.h"
+ #include "rt64_present.h"
+ #include "rt64_shared_queue_resources.h"
++#include "rt64_frame_dump.h"
+ 
+ #define PRESENT_QUEUE_SIZE 4
+ 
+@@ -63,6 +68,49 @@ namespace RT64 {
          uint32_t barRollTextureWidth = 0;
          uint32_t barRollTextureHeight = 0;
          RenderFormat barRollTextureFormat = RenderFormat::UNKNOWN;
@@ -75,6 +956,9 @@ diff --git a/src/hle/rt64_present_queue.h b/src/hle/rt64_present_queue.h
 +        Timestamp pacingWaited;
 +        bool uncapped = false;
 +        Timestamp presentSlot;
++        // waitForOriginalSlot()'s window: the frames in it, and the shortest any of them waited for its slot.
++        uint32_t originalSlotCount = 0;
++        std::chrono::nanoseconds originalSlotSpare = {};
 +
 +        // present-stats (?present-stats): when each present was queued, and where the present thread's time went in the
 +        // game frames since it last waited for one or dropped one, which it prints at each one it drops (threadLoop()).
@@ -99,10 +983,11 @@ diff --git a/src/hle/rt64_present_queue.h b/src/hle/rt64_present_queue.h
  
          PresentQueue();
          ~PresentQueue();
-@@ -75,6 +119,9 @@
+@@ -75,6 +123,10 @@ namespace RT64 {
          void setup(const External &ext);
          void threadPresent(const Present &present, bool &swapChainValid);
          void skipInterpolation();
++        void waitForOriginalSlot(uint32_t originalRate, uint32_t swapChainRate);
 +        void pace(bool presentDropped);
 +        void resetBusyFrames();
 +        void reportDroppedPresent(int droppedCursor, int nextCursor);
@@ -126,7 +1011,7 @@ diff --git a/src/hle/rt64_state.cpp b/src/hle/rt64_state.cpp
  #include "im3d/im3d.h"
  #include "im3d/im3d_math.h"
  #include "imgui/imgui.h"
-@@ -84,6 +91,8 @@
+@@ -84,6 +91,8 @@ namespace RT64 {
          displayListAddress = 0;
          displayListCounter = 0;
          rdramCheckPending = true;
@@ -135,7 +1020,29 @@ diff --git a/src/hle/rt64_state.cpp b/src/hle/rt64_state.cpp
          workloadCounter = 0;
          lastScreenHash = 0;
          lastScreenFactorCounter = 0;
-@@ -363,6 +372,28 @@
+@@ -146,6 +155,13 @@ namespace RT64 {
+     }
+ 
+     bool State::checkDrawState() {
++#   if RT64_INTERPOLATE_RECT_SCROLLS
++        if (ownTilesNext) {
++            drawStatus.setChanged(DrawAttribute::Texture);
++            ownTilesNext = false;
++        }
++#   endif
++
+         if (!drawStatus.isChanged()) {
+             return false;
+         }
+@@ -272,6 +288,7 @@ namespace RT64 {
+                     dstCallTile.reinterpretSiz = 0;
+                     dstCallTile.reinterpretFmt = 0;
+                     dstCallTile.tlut = rdp->otherMode.textLUT();
++                    dstCallTile.sampledHash = 0;
+                     dstCallTile.minTexcoord = { INT_MAX, INT_MAX };
+                     dstCallTile.maxTexcoord = { INT_MIN, INT_MIN };
+ 
+@@ -363,9 +380,44 @@ namespace RT64 {
                      checkResult = framebufferManager.checkRegionsTMEM(checkTMEMStart, checkTMEMEnd, dstCallTile.lineWidth, tile.siz, tile.fmt, tile.uls, usesTLUT, tile.palette);
                      dstCallTile.syncRequired = checkResult.syncRequired;
  
@@ -150,22 +1057,41 @@ diff --git a/src/hle/rt64_state.cpp b/src/hle/rt64_state.cpp
 +                    // vision copies each of the framebuffer's rows this way through a 513x9 tile of line 160, which checks
 +                    // all of TMEM against a line twice the row's, so without this each row's texture came from RDRAM:
 +                    // ~250 TMEM uploads a frame, each waiting for the GPU to write the framebuffer back first.
-+                    dstCallTile.rowTileCopy = false;
++                    //
++                    // A framebuffer block loaded at the tile's TMEM address with the tile's line is sampled from its tile
++                    // copy the same way when the tile's size or mask reach past the block. Mario Tennis draws a sprite in
++                    // its heaviest scenes as 31 rectangles, each sampling a 16x16 block of the screen buffer it then draws
++                    // over through a 32x32 tile, and each waited for the GPU and the screen buffer back in RAM: 31 of a
++                    // list's 38 syncs, each a GPU round trip.
++                    dstCallTile.texcoordTileCopy = false;
 +                    if (gpuCopiesEnabled && !checkResult.valid() && !RGBA32 && !usesTLUT) {
-+                        const FramebufferManager::CheckCopyResult rowResult = framebufferManager.checkRowTileCopy(tile.tmem, tile.siz, tile.fmt);
-+                        if (rowResult.valid()) {
-+                            dstCallTile.rowTileCopy = true;
-+                            dstCallTile.rowTileFallbackHash = rdp->tileReplacementHashes[tileIndex];
-+                            checkResult = rowResult;
++                        FramebufferManager::CheckCopyResult texcoordResult = framebufferManager.checkRowTileCopy(tile.tmem, tile.siz, tile.fmt);
++                        if (!texcoordResult.valid()) {
++                            texcoordResult = framebufferManager.checkLeadingTileCopy(tile.tmem, dstCallTile.lineWidth, tile.siz, tile.fmt);
++                        }
++
++                        if (texcoordResult.valid()) {
++                            dstCallTile.texcoordTileCopy = true;
++                            checkResult = texcoordResult;
 +                        }
 +                    }
 +#               endif
 +
                      if (gpuCopiesEnabled && checkResult.valid()) {
                          dstCallTile.tileCopyUsed = true;
++#                   if RT64_TILE_COPY_TMEM_FALLBACK
++                        dstCallTile.tileCopyFallbackHash = rdp->tileReplacementHashes[tileIndex];
++#                   endif
                          dstCallTile.tmemHashOrID = checkResult.tileId;
-@@ -383,7 +414,12 @@
++                        dstCallTile.tileCopySource = framebufferManager.tileCopySource(checkResult.tileId, tile.tmem);
+                         dstCallTile.tileCopyWidth = checkResult.tileWidth;
+                         dstCallTile.tileCopyHeight = checkResult.tileHeight;
+ 
+@@ -381,9 +433,15 @@ namespace RT64 {
+                     }
+                     else {
                          dstCallTile.tileCopyUsed = false;
++                        dstCallTile.tileCopySource = 0;
                          dstCallTile.tmemHashOrID = rdp->tileReplacementHashes[tileIndex];
  
 +#                   if defined(__EMSCRIPTEN__)
@@ -177,7 +1103,16 @@ diff --git a/src/hle/rt64_state.cpp b/src/hle/rt64_state.cpp
                              FramebufferPair &fbPair = workload.fbPairs[workload.currentFramebufferPairIndex()];
                              fbPair.syncRequired = true;
                          }
-@@ -473,6 +509,7 @@
+@@ -453,6 +511,8 @@ namespace RT64 {
+         }
+ 
+         if (drawStatus.isChanged(DrawAttribute::ExtendedFlags)) {
++            drawCall.rdpParams.decalFront = rdp->extended.web.decalFront;
++            drawCall.rdpParams.depthGroup = rdp->extended.web.depthGroup;
+             drawCall.extendedFlags = rdp->extended.drawExtendedFlags;
+         }
+ 
+@@ -473,6 +533,7 @@ namespace RT64 {
          drawCall.NoN = rsp->NoN;
          drawCall.drawStatusChanges = drawStatus.changed;
          drawCall.callIndex = workload.gameCallCount++;
@@ -185,7 +1120,7 @@ diff --git a/src/hle/rt64_state.cpp b/src/hle/rt64_state.cpp
  
          // Add the draw call to the FB pair.
          GameCall gameCall;
-@@ -578,7 +615,41 @@
+@@ -578,7 +639,41 @@ namespace RT64 {
              }
  
              // Synchronization will be required unless direct reinterpretation is possible (which is not implemented yet).
@@ -227,7 +1162,23 @@ diff --git a/src/hle/rt64_state.cpp b/src/hle/rt64_state.cpp
                  fbPair.syncRequired = true;
              }
  
-@@ -618,6 +689,15 @@
+@@ -586,6 +681,7 @@ namespace RT64 {
+             uint64_t writeTimestamp = framebufferManager.nextWriteTimestamp();
+             colorFb->RAMBytes = std::max(colorFb->RAMBytes, colorFbBytes);
+             colorFb->modifiedBytes = std::max(int32_t(colorFb->modifiedBytes - colorFbBytes), 0);
++            colorFb->cpuChangedBytes = std::max(int32_t(colorFb->cpuChangedBytes - colorFbBytes), 0);
+             colorFb->lastWriteFmt = colorImg.fmt;
+             colorFb->lastWriteTimestamp = writeTimestamp;
+             framebufferManager.changeRAM(colorFb, colorFb->addressStart, colorFb->addressStart + colorFbBytes);
+@@ -595,6 +691,7 @@ namespace RT64 {
+                 uint32_t depthFbBytes = depthFb->imageRowBytes(depthWriteWidth) * depthFb->height;
+                 depthFb->RAMBytes = std::max(depthFb->RAMBytes, depthFbBytes);
+                 depthFb->modifiedBytes = std::max(int32_t(depthFb->modifiedBytes - depthFbBytes), 0);
++                depthFb->cpuChangedBytes = std::max(int32_t(depthFb->cpuChangedBytes - depthFbBytes), 0);
+                 depthFb->lastWriteFmt = G_IM_FMT_DEPTH;
+                 depthFb->lastWriteTimestamp = writeTimestamp;
+                 framebufferManager.changeRAM(depthFb, depthFb->addressStart, depthFb->addressStart + depthFbBytes);
+@@ -618,7 +715,19 @@ namespace RT64 {
      }
      
      void State::checkRDRAM() {
@@ -241,9 +1192,13 @@ diff --git a/src/hle/rt64_state.cpp b/src/hle/rt64_state.cpp
 +        landRAMCopies(true);
 +
          if (!rdramCheckPending) {
++#       if RT64_DROP_CPU_WRITTEN_FRAMEBUFFERS
++            checkCPUWrites();
++#       endif
              return;
          }
-@@ -637,6 +717,9 @@
+         
+@@ -637,12 +746,81 @@ namespace RT64 {
              }
  
              framebufferManager.performDiscards(drawFbDiscards);
@@ -253,7 +1208,89 @@ diff --git a/src/hle/rt64_state.cpp b/src/hle/rt64_state.cpp
          }
  
          rdramCheckPending = false;
-@@ -782,6 +865,139 @@
+     }
+ 
++    void State::checkCPUWrites() {
++        // Without render to RAM, nothing RT64 draws reaches RDRAM, and nothing checked whether the CPU had written over a
++        // framebuffer since: RT64 kept every framebuffer a game ever drew into, and a texture the game loaded from the
++        // RAM of one was taken from what RT64 last drew there. A game that draws into a framebuffer in its heap once and
++        // later fills that memory with other data was drawn with the old framebuffer instead of its textures: Mario Party
++        // draws a 320 by 240 framebuffer in its heap as it starts, and after about 40 minutes of a board the minigame
++        // preview of its rules screen, a picture the game decodes into the heap, landed in that memory and was drawn
++        // black, or only its top rows. So, as render to RAM does at the start of a list (uploadRAM()), a framebuffer is
++        // dropped once the CPU has changed a quarter of its bytes since a list last drew into it: what RDRAM held of it
++        // when that list ended (FramebufferManager::keepDrawnRAM()) is compared with what it holds when the next list
++        // starts. The CPU's changes aren't put over RT64's picture as render to RAM does, since the RAM they would be
++        // compared with never held that picture: a framebuffer the CPU changed less of is used as it was drawn.
++        if (framebufferManager.checkCPUWrites(RDRAM, drawFbDiscards)) {
++            framebufferManager.performDiscards(drawFbDiscards);
++#       if RT64_FREE_DISCARDED_TARGETS
++            renderTargetManager.discard(drawFbDiscards, workloadCounter);
++#       endif
++        }
++    }
++
+     void State::fullSyncFramebufferPairTiles(Workload &workload, FramebufferPair &fbPair, uint32_t &loadOpCursor, uint32_t &rdpTileCursor) {
++#   if RT64_DROP_CPU_WRITTEN_FRAMEBUFFERS
++        // What RDRAM holds of the framebuffers the pair drew, which the next list's start compares with
++        // (checkCPUWrites()). Kept as the list's tiles are loaded, before the game is told the RDP is done, so nothing
++        // the CPU writes after is taken in. Render to RAM checks the CPU's writes itself and forgets these at the list's end.
++        framebufferManager.keepDrawnRAM(RDRAM, fbPair.colorImage.address);
++        framebufferManager.keepDrawnRAM(RDRAM, fbPair.depthImage.address);
++#   endif
++#   if RT64_INTERPOLATE_RECT_SCROLLS
++        // A raw TMEM tile's hash covers all of TMEM, whatever the call samples of it: a rect drawn from a few texels
++        // through a tile that wraps at 128 by 128 is hashed with what earlier draws left in TMEM past them, and, through
++        // a 16-colour palette loaded with gDPLoadTLUT_pal256, with the 240 entries loaded past it from whatever follows
++        // the palette in RAM. Its hash changed whenever any of that did, so it was another texture to matchRectScrolls:
++        // Excitebike 64's place marker, an arrow over the rider ahead drawn from a CI4 tile masked to 128 by 128,
++        // changed hash with what was left in TMEM and with the next rider's data, which follows its palette's 16
++        // colours in RAM: in 16 s of a race at 120 Hz it moved a few pixels and was drawn where the game put it in
++        // the frames between in 35 game frames, shaking against its place number and its rider. A raw TMEM tile also
++        // gets the hash of what its texcoords sample (sampledHash): the TMEM a tile of that many texels and rows from
++        // its start hashes, with the palette's colours its texels use, for texcoords that stay at or past the start.
++        // Measured as fullSync() does for a sync's TMEM; only a rect's is compared (sameTiles). Defined here, apart
++        // from uploadTile's arguments and the lines beside them, which ports' own RT64 changes.
++        auto sampledHash = [&](const DrawCallTile &callTile) -> uint64_t {
++            if (!callTile.validTexcoords()) {
++                return 0;
++            }
++
++            const auto &loadTile = callTile.loadTile;
++            const float xScale = ShiftScaleMap[loadTile.shifts];
++            const float yScale = ShiftScaleMap[loadTile.shiftt];
++            const int32_t minS = int(callTile.minTexcoord.x * xScale) - (loadTile.uls >> 2);
++            const int32_t minT = int(callTile.minTexcoord.y * yScale) - (loadTile.ult >> 2);
++            const int32_t maxS = int(ceilf(callTile.maxTexcoord.x * xScale)) - (loadTile.uls >> 2);
++            const int32_t maxT = int(ceilf(callTile.maxTexcoord.y * yScale)) - (loadTile.ult >> 2);
++            if ((minS < 0) || (minT < 0)) {
++                return 0;
++            }
++
++            const uint16_t texels = uint16_t(std::clamp(maxS, 1, int32_t(callTile.sampleWidth)));
++            const uint16_t rows = uint16_t(std::clamp(maxT, 1, int32_t(callTile.sampleHeight)));
++            if (TMEMHasher::requiresRawTMEM(loadTile, texels, rows, callTile.tlut)) {
++                return 0;
++            }
++
++            return TMEMHasher::hash(reinterpret_cast<const uint8_t *>(rdp->TMEM), loadTile, texels, rows, callTile.tlut, TMEMHasher::CurrentHashVersion);
++        };
++#   endif
++
+         auto loadOperation = [&](uint32_t loadOpIndex) {
+             const auto &loadOp = workload.drawData.loadOperations[loadOpIndex];
+ 
+@@ -674,6 +852,9 @@ namespace RT64 {
+                 }
+                 else if (callTile.rawTMEM) {
+                     callTile.tmemHashOrID = textureManager.uploadTMEM(this, callTile.loadTile, ext.textureCache, workload.submissionFrame, 0, RDP_TMEM_BYTES, callTile.sampleWidth, callTile.sampleHeight, callTile.tlut);
++#               if RT64_INTERPOLATE_RECT_SCROLLS
++                    callTile.sampledHash = sampledHash(callTile);
++#               endif
+                 }
+                 else {
+                     callTile.tmemHashOrID = textureManager.uploadTexture(this, callTile.loadTile, ext.textureCache, workload.submissionFrame, callTile.sampleWidth, callTile.sampleHeight, callTile.tlut);
+@@ -782,6 +963,159 @@ namespace RT64 {
          }
      }
      
@@ -270,6 +1307,18 @@ diff --git a/src/hle/rt64_state.cpp b/src/hle/rt64_state.cpp
 +    void State::addPendingRAMCopy(Framebuffer *fb, uint32_t rowWidth, uint32_t rowStart, uint32_t rowEnd) {
 +        pendingRAMCopies.push_back({ fb->addressStart, rowWidth, rowStart, rowEnd });
 +        keepPendingRAMImage(fb, rowWidth, rowEnd);
++
++        // Only the rows the copy writes are checked for the CPU's writes when it lands: the rows before rowStart can be
++        // memory of the game's own that nothing drew to. Perfect Dark's split screen points the bottom player's depth
++        // image half a screen before the z-buffer, its scissor keeping the draws inside the z-buffer, and the players'
++        // structs below it, which the game writes every tick, dropped that player's whole copy in a list of five.
++        PendingRAMImage &image = pendingRAMImages[fb->addressStart];
++        const uint32_t rowBytes = fb->imageRowBytes(rowWidth);
++        const size_t firstWord = (fb->addressStart + rowStart * rowBytes - image.start) / 4;
++        const size_t endWord = std::min(image.words.size(), size_t(fb->addressStart + rowEnd * rowBytes - image.start + 3) / 4);
++        if (firstWord < endWord) {
++            image.copiedWords.emplace_back(firstWord, endWord);
++        }
 +    }
 +
 +    void State::keepPendingRAMImage(Framebuffer *fb, uint32_t rowWidth, uint32_t rowEnd) {
@@ -322,11 +1371,13 @@ diff --git a/src/hle/rt64_state.cpp b/src/hle/rt64_state.cpp
 +
 +        // The game has had the list's completion and runs meanwhile, so it may have reused a framebuffer's memory. Each
 +        // frame is converted outside RDRAM and written in a word at a time, only where RDRAM still holds what it held
-+        // when the list ended: a framebuffer the CPU wrote to before its copy lands keeps all of what it holds, and one
-+        // the CPU writes to while its copy lands keeps every word the CPU wrote, the copy stopping there. Either way
-+        // the next list sees the framebuffer as changed, as it would any other change the CPU made. A word the CPU
-+        // wrote with the value it already held can't be told from one left alone, and gets the frame: a game whose
-+        // reuse of a framebuffer's memory relies on that (zeroes written over zeroes) can't take the copy late.
++        // when the list ended: a framebuffer the CPU wrote to before its copy lands, in the rows its copies write,
++        // keeps all of what it holds (a write to its other rows, which no copy changes, is left as it is and lands
++        // the copy), and one the CPU writes to while its copy lands keeps every word the CPU wrote, the copy stopping
++        // there. Either way the next list sees the framebuffer as changed, as it would any other change the CPU made. A
++        // word the CPU wrote with the value it already held can't be told from one left alone, and gets the frame: a
++        // game whose reuse of a framebuffer's memory relies on that (zeroes written over zeroes) can't take the copy
++        // late.
 +        auto reportCpuWrite = [this](uint32_t address, bool whileLanding) {
 +            lateRAMCopyCpuWrites++;
 +            const uint32_t n = lateRAMCopyCpuWrites;
@@ -348,7 +1399,13 @@ diff --git a/src/hle/rt64_state.cpp b/src/hle/rt64_state.cpp
 +            uint32_t *ramWords = reinterpret_cast<uint32_t *>(&RDRAM[image.start]);
 +            if (!image.checked) {
 +                image.checked = true;
-+                image.cpuWrote = (memcmp(ramWords, image.words.data(), image.words.size() * 4) != 0);
++                for (const auto &range : image.copiedWords) {
++                    if (memcmp(&ramWords[range.first], &image.words[range.first], (range.second - range.first) * 4) != 0) {
++                        image.cpuWrote = true;
++                        break;
++                    }
++                }
++
 +                if (image.cpuWrote) {
 +                    reportCpuWrite(copy.address, false);
 +                }
@@ -393,7 +1450,7 @@ diff --git a/src/hle/rt64_state.cpp b/src/hle/rt64_state.cpp
      void State::listProcessBegin() {
          dlCpuProfiler.start();
      }
-@@ -791,6 +1007,7 @@
+@@ -791,6 +1125,7 @@ namespace RT64 {
      }
  
      void State::fullSync() {
@@ -401,7 +1458,7 @@ diff --git a/src/hle/rt64_state.cpp b/src/hle/rt64_state.cpp
          flush();
          submitFramebufferPair(FramebufferPair::FlushReason::ProcessDisplayListsEnd);
  
-@@ -810,6 +1027,7 @@
+@@ -810,6 +1145,7 @@ namespace RT64 {
          // Copy the current state's extended parameters into the workload.
          workload.extended.ditherNoiseStrength = extended.ditherNoiseStrength;
          workload.extended.texcoordWrapPoint = extended.texcoordWrapPoint;
@@ -409,7 +1466,7 @@ diff --git a/src/hle/rt64_state.cpp b/src/hle/rt64_state.cpp
  
          auto emitTileWarning = [&](CommandWarning warning, size_t tileIndex) {
              warning.indexType = CommandWarning::IndexType::TileIndex;
-@@ -820,6 +1038,7 @@
+@@ -820,6 +1156,7 @@ namespace RT64 {
          // Validate all tile copies to be used during the rendering.
          const bool extendedRenderToRAMSet = (extended.renderToRAM < UINT8_MAX);
          const bool renderToRDRAM = extendedRenderToRAMSet ? (extended.renderToRAM != 0) : ext.emulatorConfig->framebuffer.renderToRAM;
@@ -417,7 +1474,7 @@ diff --git a/src/hle/rt64_state.cpp b/src/hle/rt64_state.cpp
          const bool warningsEnabled = ext.userConfig->developerMode;
          const bool linearFiltering = !ext.userConfig->threePointFiltering;
          const size_t callTileCount = workload.drawData.callTiles.size();
-@@ -846,6 +1065,36 @@
+@@ -846,6 +1183,36 @@ namespace RT64 {
  
              }
  
@@ -454,21 +1511,52 @@ diff --git a/src/hle/rt64_state.cpp b/src/hle/rt64_state.cpp
              // The rest of the validation doesn't apply to tiles that aren't GPU copies or sampling TMEM directly.
              if (!callTile.tileCopyUsed && !callTile.rawTMEM) {
                  continue;
-@@ -915,6 +1164,13 @@
+@@ -915,6 +1282,16 @@ namespace RT64 {
                  const bool insufficientHeight = (maxTexcoord.y > callTile.tileCopyHeight);
                  if (insufficientWidth || insufficientHeight) {
                      callTile.tileCopyUsed = false;
-+#               if defined(__EMSCRIPTEN__)
-+                    // A row's tile copy that the texcoords leave samples TMEM's contents as before. The sync this needs
-+                    // is the one the original check asked for (syncRequired).
-+                    if (callTile.rowTileCopy) {
-+                        callTile.tmemHashOrID = callTile.rowTileFallbackHash;
-+                    }
++#               if RT64_TILE_COPY_TMEM_FALLBACK
++                    // A tile copy the texcoords leave samples TMEM's contents as the tile would have without one, not
++                    // the copy's ID taken for a TMEM hash, which uploadTile() gives an empty texture: the tile's rows
++                    // past the copy are in RAM, and the copy holds only as many of the framebuffer's rows as were last
++                    // drawn into it. Mario Golf's Ring Shot rings sample a 32x32 map of the scene the game rebuilds
++                    // each frame from strips, often fewer than its 32 rows, and the rings drew black until a frame drew
++                    // all of them. The sync this needs is the one the original check asked for (syncRequired), asked
++                    // for below as for any TMEM.
++                    callTile.tmemHashOrID = callTile.tileCopyFallbackHash;
 +#               endif
                  }
                  else {
                      callTile.rawTMEM = false;
-@@ -1104,7 +1360,8 @@
+@@ -943,6 +1320,7 @@ namespace RT64 {
+         // Fill out all the rendering data for the framebuffer pairs that will be uploaded.
+         const UserConfiguration::Upscale2D upscale2D = ext.userConfig->upscale2D;
+         const bool scaleLOD = ext.enhancementConfig->textureLOD.scale;
++        const bool forcePointFiltering = ext.enhancementConfig->textureFilter.forcePoint;
+         const bool usesHDR = ext.shaderLibrary->usesHDR;
+         const std::vector<uint32_t> &faceIndices = workload.drawData.faceIndices;
+         uint32_t faceIndex = uint32_t(workload.drawRanges.faceIndices.first);
+@@ -976,6 +1354,10 @@ namespace RT64 {
+ 
+                     shaderDesc.colorCombiner = callDesc.colorCombiner;
+                     shaderDesc.otherMode = callDesc.otherMode;
++                    if (forcePointFiltering) {
++                        shaderDesc.otherMode.H &= ~(3U << G_MDSFT_TEXTFILT);
++                    }
++
+                     shaderDesc.flags = {};
+ 
+                     // Check if the blender uses a standard fog cycle. We override it and indicate it on
+@@ -999,7 +1381,7 @@ namespace RT64 {
+                     const bool oneCycleHardwareBug = (callDesc.otherMode.cycleType() == G_CYC_1CYCLE);
+                     auto &flags = shaderDesc.flags;
+                     flags.rect = (proj.type == Projection::Type::Rectangle);
+-                    flags.linearFiltering = linearFiltering || forceLinearFiltering;
++                    flags.linearFiltering = !forcePointFiltering && (linearFiltering || forceLinearFiltering);
+                     flags.usesTexture0 = callDesc.colorCombiner.usesTexture(callDesc.otherMode, 0, oneCycleHardwareBug);
+                     flags.usesTexture1 = callDesc.colorCombiner.usesTexture(callDesc.otherMode, 1, oneCycleHardwareBug);
+                     flags.blenderApproximation = static_cast<unsigned>(blenderEmuReqs.approximateEmulation);
+@@ -1104,7 +1486,8 @@ namespace RT64 {
  
                      // Submit the shader to the cache so compilation can start right away.
                      // Ignore any calls that use fill type, as they're emulated without using a shader.
@@ -478,7 +1566,7 @@ diff --git a/src/hle/rt64_state.cpp b/src/hle/rt64_state.cpp
                          ext.rasterShaderCache->submit(shaderDesc);
                      }
  
-@@ -1115,7 +1372,23 @@
+@@ -1115,7 +1498,23 @@ namespace RT64 {
                      renderParams.omH = shaderDesc.otherMode.H;
                      renderParams.flags = shaderDesc.flags;
  
@@ -503,7 +1591,7 @@ diff --git a/src/hle/rt64_state.cpp b/src/hle/rt64_state.cpp
                      workload.drawData.renderParams.emplace_back(renderParams);
                  }
              }
-@@ -1255,6 +1528,10 @@
+@@ -1255,6 +1654,10 @@ namespace RT64 {
                              resizedTargets.emplace(colorDepthPair.second);
                          }
                      }
@@ -514,17 +1602,48 @@ diff --git a/src/hle/rt64_state.cpp b/src/hle/rt64_state.cpp
                  }
  
                  for (RenderTarget *renderTarget : resizedTargets) {
-@@ -1265,6 +1542,9 @@
+@@ -1265,6 +1668,40 @@ namespace RT64 {
              };
  
              auto renderAndSynchronize = [&](uint32_t maxFramebufferPair) {
 +                // The last batch's copies to RAM can wait for the next list (renderToRAMLate): nothing in this one reads them.
 +                const bool copyLate = ext.emulatorConfig->framebuffer.renderToRAMLate && (maxFramebufferPair == workload.fbPairCount);
 +
++                // Which pairs' colour images go to RAM: with renderToRAMLateDepthOnly, in the late batch, only a framebuffer
++                // drawn as a depth buffer, and that only if no later pair of the batch copies it as depth over the same rows,
++                // which would write over it as the copies land.
++                thread_local std::vector<uint8_t> colorCopied;
++                colorCopied.assign(maxFramebufferPair - framebufferPairCursor, 1);
++                if (copyLate && ext.emulatorConfig->framebuffer.renderToRAMLateDepthOnly) {
++                    for (uint32_t p = framebufferPairCursor; p < maxFramebufferPair; p++) {
++                        if (!getFramebufferPairs(p)) {
++                            continue;
++                        }
++
++                        if (!colorFb->everUsedAsDepth) {
++                            colorCopied[p - framebufferPairCursor] = 0;
++                            continue;
++                        }
++
++                        const Framebuffer *fb = colorFb;
++                        const uint32_t rowWidth = colorWriteWidth;
++                        const uint32_t rowStart = colorRowStart;
++                        const uint32_t rowEnd = std::min(colorRowEnd, colorFb->height);
++                        for (uint32_t q = p + 1; q < maxFramebufferPair; q++) {
++                            if (getFramebufferPairs(q) && (depthFb == fb) && (depthWriteWidth == rowWidth) && (depthRowStart <= rowStart) &&
++                                (std::min(depthRowEnd, depthFb->height) >= rowEnd))
++                            {
++                                colorCopied[p - framebufferPairCursor] = 0;
++                                break;
++                            }
++                        }
++                    }
++                }
++
                  // Preprocess all the framebuffer operations.
                  uint32_t pairCursor = framebufferPairCursor;
                  while (pairCursor < maxFramebufferPair) {
-@@ -1281,7 +1561,12 @@
+@@ -1281,7 +1718,12 @@ namespace RT64 {
                  while (pairCursor < maxFramebufferPair) {
                      const FramebufferPair &fbPair = workload.fbPairs[pairCursor];
                      if (getTargetsFromPair(pairCursor)) {
@@ -538,7 +1657,7 @@ diff --git a/src/hle/rt64_state.cpp b/src/hle/rt64_state.cpp
                          FramebufferRenderer::DrawParams drawParams;
                          drawParams.worker = ext.framebufferGraphicsWorker;
                          drawParams.fbStorage = &fbStorage;
-@@ -1347,7 +1632,7 @@
+@@ -1347,7 +1789,7 @@ namespace RT64 {
                  }
  
                  // Record all setup previous to drawing any of the recorded framebuffers.
@@ -547,7 +1666,7 @@ diff --git a/src/hle/rt64_state.cpp b/src/hle/rt64_state.cpp
                  framebufferRenderer->recordSetup(ext.framebufferGraphicsWorker, bufferUploaders, queuedProcessor, nullptr, &workload.outputBuffers, false);
  
                  // Record the command list for the framebuffer pairs.
-@@ -1386,7 +1671,7 @@
+@@ -1386,7 +1828,7 @@ namespace RT64 {
                              uint32_t readRowCount = colorFb->height - colorFb->readHeight;
                              uint32_t readFbBytes = readRowBytes * readRowCount;
                              uint32_t storageAddress = colorImg.address + readRowBytes * colorFb->readHeight;
@@ -556,7 +1675,7 @@ diff --git a/src/hle/rt64_state.cpp b/src/hle/rt64_state.cpp
                              FramebufferChange *colorFbChange = colorFb->readChangeFromStorage(ext.framebufferGraphicsWorker, workload.fbStorage, scratchFbChangePool, Framebuffer::Type::Color,
                                  colorImg.fmt, pairCursor, colorFb->readHeight, readRowCount, ext.shaderLibrary);
  
-@@ -1430,7 +1715,7 @@
+@@ -1430,7 +1872,7 @@ namespace RT64 {
                                  uint32_t readRowCount = depthFb->height - depthFb->readHeight;
                                  uint32_t readFbBytes = readRowBytes * readRowCount;
                                  uint32_t storageAddress = depthImg.address + readRowBytes * depthFb->readHeight;
@@ -565,7 +1684,18 @@ diff --git a/src/hle/rt64_state.cpp b/src/hle/rt64_state.cpp
                                  FramebufferChange *depthFbChange = depthFb->readChangeFromStorage(ext.framebufferGraphicsWorker, workload.fbStorage, scratchFbChangePool, Framebuffer::Type::Depth,
                                      G_IM_FMT_DEPTH, pairCursor, depthFb->readHeight, readRowCount, ext.shaderLibrary);
  
-@@ -1472,15 +1757,26 @@
+@@ -1456,7 +1898,9 @@ namespace RT64 {
+                         }
+ 
+                         // Copy results from render targets back to RAM.
+-                        colorFb->copyRenderTargetToNative(ext.framebufferGraphicsWorker, colorTarget, colorWriteWidth, colorRowStart, colorRowEnd, colorImg.fmt, ditherRandomSeed++, ext.shaderLibrary);
++                        if (colorCopied[pairCursor - framebufferPairCursor]) {
++                            colorFb->copyRenderTargetToNative(ext.framebufferGraphicsWorker, colorTarget, colorWriteWidth, colorRowStart, colorRowEnd, colorImg.fmt, ditherRandomSeed++, ext.shaderLibrary);
++                        }
+ 
+                         if (depthWriteWidth > 0) {
+                             depthFb->copyRenderTargetToNative(ext.framebufferGraphicsWorker, depthTarget, depthWriteWidth, depthRowStart, depthRowEnd, G_IM_FMT_DEPTH, ditherRandomSeed++, ext.shaderLibrary);
+@@ -1472,21 +1916,40 @@ namespace RT64 {
                  ext.framebufferGraphicsWorker->commandList->end();
                  framebufferRenderer->waitForUploaders();
                  ext.framebufferGraphicsWorker->execute();
@@ -587,7 +1717,9 @@ diff --git a/src/hle/rt64_state.cpp b/src/hle/rt64_state.cpp
                  while (pairCursor < maxFramebufferPair) {
                      if (getFramebufferPairs(pairCursor)) {
 -                        colorFb->copyNativeToRAM(&RDRAM[colorFb->addressStart], colorWriteWidth, colorRowStart, std::min(colorRowEnd, colorFb->height));
-+                        copyToRAM(colorFb, colorWriteWidth, colorRowStart, std::min(colorRowEnd, colorFb->height));
++                        if (colorCopied[pairCursor - framebufferPairCursor]) {
++                            copyToRAM(colorFb, colorWriteWidth, colorRowStart, std::min(colorRowEnd, colorFb->height));
++                        }
  
                          if (depthWriteWidth > 0) {
 -                            depthFb->copyNativeToRAM(&RDRAM[depthFb->addressStart], depthWriteWidth, depthRowStart, std::min(depthRowEnd, depthFb->height));
@@ -595,7 +1727,19 @@ diff --git a/src/hle/rt64_state.cpp b/src/hle/rt64_state.cpp
                          }
                      }
  
-@@ -1509,8 +1805,10 @@
+                     pairCursor++;
+                 }
+ 
++                // A late batch that left nothing to copy has nothing for landRAMCopies to wait on, and its command list is
++                // begun again by the next one: wait for it here, as a batch copied at once does.
++                if (copyLate && pendingRAMCopies.empty()) {
++                    ext.framebufferGraphicsWorker->wait();
++                }
++
+                 framebufferPairCursor = maxFramebufferPair;
+             };
+ 
+@@ -1509,8 +1972,10 @@ namespace RT64 {
                          colorFb->readHeight = 0;
                      }
  
@@ -607,7 +1751,7 @@ diff --git a/src/hle/rt64_state.cpp b/src/hle/rt64_state.cpp
                          if (dummyDepthTarget == nullptr) {
                              dummyDepthTarget = std::make_unique<RenderTarget>(0, Framebuffer::Type::Depth, renderTargetManager.multisampling, renderTargetManager.usesHDR);
                              dummyDepthTarget->setupDepth(ext.framebufferGraphicsWorker, rtWidth, rtHeight);
-@@ -1521,6 +1819,7 @@
+@@ -1521,6 +1986,7 @@ namespace RT64 {
                          }
  
                          colorDepthPairs.emplace_back(colorTarget, dummyDepthTarget.get());
@@ -615,7 +1759,7 @@ diff --git a/src/hle/rt64_state.cpp b/src/hle/rt64_state.cpp
                      }
                      // Resize the depth target if necessary.
                      else if (depthTarget != nullptr) {
-@@ -1561,8 +1860,32 @@
+@@ -1561,8 +2027,32 @@ namespace RT64 {
                  fullSyncFramebufferPairTiles(workload, fbPair, loadOpCursor, rdpTileCursor);
              }
  
@@ -648,7 +1792,21 @@ diff --git a/src/hle/rt64_state.cpp b/src/hle/rt64_state.cpp
          }
          else {
              // Process all tiles.
-@@ -1592,11 +1915,18 @@
+@@ -1570,6 +2060,13 @@ namespace RT64 {
+                 fullSyncFramebufferPairTiles(workload, workload.fbPairs[f], loadOpCursor, rdpTileCursor);
+             }
+ 
++            // Without render to RAM nothing of RDRAM is read for the list once its tiles are loaded: what is left is
++            // RT64's own uploads, the wait for the GPU to take them, and the workload's submission. So, as with the late
++            // copy above, if the list ends here the game is told the RDP is done now and goes on meanwhile.
++            if (listEndsAfterFullSync && (ext.app->core.rdpDone != nullptr)) {
++                ext.app->core.rdpDone();
++            }
++
+             // Do not render anything, just wait for the data to be uploaded.
+             ext.framebufferGraphicsWorker->commandList->begin();
+             ext.drawDataUploader->commandListBeforeBarriers(ext.framebufferGraphicsWorker);
+@@ -1592,17 +2089,55 @@ namespace RT64 {
              textureManager.removeHashes(evictedTextureHashes);
          }
  
@@ -665,10 +1823,55 @@ diff --git a/src/hle/rt64_state.cpp b/src/hle/rt64_state.cpp
 +            if (!rdpToldDone) {
 +                framebufferManager.hashTracking(RDRAM);
 +            }
++
++            // Render to RAM checks the CPU's writes itself (checkRDRAM()).
++            framebufferManager.forgetDrawnRAM();
  
              advanceFramebufferRenderer();
  
-@@ -1816,7 +2146,7 @@
+             // Indicate the next time a display list is parsed, RDRAM should be checked.
+             rdramCheckPending = true;
+         }
++#   if RT64_HASH_FILLED_FRAMEBUFFERS
++        else {
++            // RT64_HASH_FILLED_FRAMEBUFFERS: without Render to RAM, what RDRAM holds of a framebuffer is only what the CPU
++            // wrote there, and updateScreen() puts what differs from its hash over the picture, as a write made after the
++            // draw. The hash is otherwise only taken there, at a VI that shows the framebuffer, so what the CPU wrote before
++            // a list that cleared the framebuffer came back over the clear at the next VI that showed it. Excitebike 64
++            // copies a track's models into its spare framebuffer as a race loads, and the race's first frame fills it
++            // black: the console's RDP overwrote the copy in RDRAM, and RT64 showed it over the black for a frame. So a
++            // framebuffer this list filled across its whole width and every row RDRAM holds of it is hashed as the list
++            // ends: what the CPU wrote before is taken as filled over, and only what it writes after is put over the
++            // picture. One the list drew only part of keeps its hash, so what the CPU wrote where the list didn't draw
++            // still shows, as on the console (a picture a game decodes into a framebuffer and draws text over). Checking
++            // RAM at the next list's start instead, as render to RAM does, still showed Excitebike's copy.
++            for (uint32_t f = 0; f < workload.fbPairCount; f++) {
++                const FramebufferPair &fbPair = workload.fbPairs[f];
++                if (fbPair.filledRows == 0) {
++                    continue;
++                }
++
++                Framebuffer *colorFb = framebufferManager.find(fbPair.colorImage.address);
++                if ((colorFb != nullptr) && (colorFb->width == fbPair.colorImage.width) && (colorFb->RAMBytes > 0) &&
++                    ((colorFb->imageRowBytes(colorFb->width) * fbPair.filledRows) >= colorFb->RAMBytes))
++                {
++                    colorFb->RAMHash = XXH3_64bits(&RDRAM[colorFb->addressStart], colorFb->RAMBytes);
++                }
++            }
++        }
++#   endif
+ 
+ #   if SCRIPT_ENABLED
+         // Notify the current script the frame is about to end and should be processed.
+@@ -1622,6 +2157,7 @@ namespace RT64 {
+ 
+         if (viHistory.top().vi.visible()) {
+             workload.viFbSize = viHistory.top().vi.fbSize();
++            workload.viPixelAspect = viHistory.top().vi.pixelAspect();
+         }
+ 
+         // Log and reset profilers.
+@@ -1816,7 +2352,7 @@ namespace RT64 {
  
                  for (size_t h = 0; (h < viHistory.history.size()) && !viPresented; h++) {
                      const VIHistory::Present &entry = viHistory.history[h];
@@ -677,7 +1880,7 @@ diff --git a/src/hle/rt64_state.cpp b/src/hle/rt64_state.cpp
                      const hlslpp::uint2 fbSize = entry.vi.fbSize();
                      const uint8_t fbSiz = entry.vi.fbSiz();
                      if ((colorImg.address == fbAddress) &&
-@@ -1835,6 +2165,12 @@
+@@ -1835,6 +2371,12 @@ namespace RT64 {
          Workload &nextWorkload = ext.workloadQueue->workloads[workloadCursor];
          nextWorkload.begin(workloadCounter++);
  
@@ -690,7 +1893,7 @@ diff --git a/src/hle/rt64_state.cpp b/src/hle/rt64_state.cpp
          // Indicate on the framebuffer manager that all tile copies are free to be used again.
          framebufferManager.clearUsedTileCopies();
  
-@@ -1847,6 +2183,10 @@
+@@ -1847,6 +2389,10 @@ namespace RT64 {
      }
      
      void State::updateScreen(const VI &newVI, bool fromEarlyPresent) {
@@ -701,7 +1904,7 @@ diff --git a/src/hle/rt64_state.cpp b/src/hle/rt64_state.cpp
          // If the debugger — or the host runtime (BeetleRecomp's in-game pause menu, via externalPaused) — has
          // paused the plugin, keep submitting the last workload and screen VI for rendering and a present event.
          // RT64 only presents on a content change (see the viDifferent/fbChangesMade/screenChangesMade gate
-@@ -1886,18 +2226,36 @@
+@@ -1886,18 +2432,36 @@ namespace RT64 {
          const hlslpp::uint2 screenFbSize = newVI.fbSize();
          const uint8_t screenFbSiz = newVI.fbSiz();
          const bool viVisible = newVI.visible();
@@ -740,7 +1943,7 @@ diff --git a/src/hle/rt64_state.cpp b/src/hle/rt64_state.cpp
              }
              else if (viVisible) {
                  lastScreenFactorCounter++;
-@@ -1912,11 +2270,12 @@
+@@ -1912,11 +2476,12 @@ namespace RT64 {
          screenCpuProfiler.start();
          bool fbChangesMade = false;
          bool screenChangesMade = false;
@@ -754,7 +1957,7 @@ diff --git a/src/hle/rt64_state.cpp b/src/hle/rt64_state.cpp
              if (screenFb != nullptr) {
                  // Check compatibility of the high resolution framebuffer with the VI first.
                  // Ensure both the siz and width are the same.
-@@ -1924,6 +2283,7 @@
+@@ -1924,6 +2489,7 @@ namespace RT64 {
                      const uint8_t *fbRAM = &RDRAM[screenFb->addressStart];
                      uint64_t currentHash = XXH3_64bits(fbRAM, screenFb->RAMBytes);
                      if (currentHash != screenFb->RAMHash) {
@@ -762,7 +1965,7 @@ diff --git a/src/hle/rt64_state.cpp b/src/hle/rt64_state.cpp
                          {
                              RenderWorkerExecution workerExecution(worker);
                              thread_local std::vector<uint32_t> fbDiscards;
-@@ -1939,12 +2299,16 @@
+@@ -1939,12 +2505,16 @@ namespace RT64 {
                          // Only update the hash if it's not a discard.
                          if (present.fbOperations.front().type == FramebufferOperation::Type::WriteChanges) {
                              screenFb->RAMHash = currentHash;
@@ -779,7 +1982,7 @@ diff --git a/src/hle/rt64_state.cpp b/src/hle/rt64_state.cpp
                  }
                  else {
                      screenFb = nullptr;
-@@ -1958,6 +2322,15 @@
+@@ -1958,6 +2528,15 @@ namespace RT64 {
                  memcpy(present.storage.data(), &RDRAM[screenFbAddress], screenFbBytes);
                  uint64_t newScreenHash = XXH3_64bits(present.storage.data(), screenFbBytes);
                  screenChangesMade = (newScreenHash != lastScreenHash);
@@ -795,7 +1998,7 @@ diff --git a/src/hle/rt64_state.cpp b/src/hle/rt64_state.cpp
                  lastScreenHash = newScreenHash;
              }
          }
-@@ -1965,9 +2338,18 @@
+@@ -1965,9 +2544,18 @@ namespace RT64 {
          // We only push a new present event to the timeline when it's necessary.
          if (fromEarlyPresent || viDifferent || fbChangesMade || screenChangesMade) {
              // Push a new renderer event to the timeline for presenting this VI.
@@ -815,7 +2018,7 @@ diff --git a/src/hle/rt64_state.cpp b/src/hle/rt64_state.cpp
  
              // This presentation originates from screen changes being made manually by the CPU
              // or the game somehow not doing some form of buffering (instant input romhacks).
-@@ -1986,6 +2368,9 @@
+@@ -1986,6 +2574,9 @@ namespace RT64 {
          renderTargetManager.destroyAll();
          renderTargetManager.setMultisampling(multisampling);
          dummyDepthTarget.reset();
@@ -825,10 +2028,23 @@ diff --git a/src/hle/rt64_state.cpp b/src/hle/rt64_state.cpp
          framebufferRenderer->updateMultisampling();
          updateRenderFlagSampleCount();
      }
-@@ -2685,12 +3070,101 @@
+@@ -2250,6 +2841,7 @@ namespace RT64 {
+                     ImGui::Text("Textures");
+                     ImGui::Indent();
+                     enhanceConfigChanged = ImGui::Checkbox("Scale LOD", &enhancementConfig.textureLOD.scale) || enhanceConfigChanged;
++                    enhanceConfigChanged = ImGui::Checkbox("Force Point Filtering", &enhancementConfig.textureFilter.forcePoint) || enhanceConfigChanged;
+                     ImGui::Unindent();
+ 
+                     ImGui::EndTabItem();
+@@ -2685,12 +3277,106 @@ namespace RT64 {
          workload.debuggerCamera = debuggerInspector.camera;
          workload.debuggerRenderer = debuggerInspector.renderer;
          workload.paused = paused;
++
++#   if defined(__EMSCRIPTEN__)
++        // The game's list in its full sync ends as its workload is queued (SharedQueueResources::listInFullSync).
++        ext.sharedQueueResources->listGPUWaitEnd();
++#   endif
 +
 +        // Whether the workload draws to any framebuffer the VI has shown (shownFramebuffers), for a workload a full sync
 +        // ends. It's worked out here, not where fullSync() ends, which the games' own patches of RT64 add to. A workload
@@ -927,7 +2143,7 @@ diff --git a/src/hle/rt64_state.cpp b/src/hle/rt64_state.cpp
          present.debuggerFramebuffer.address = debuggerInspector.renderer.framebufferAddress;
          present.debuggerFramebuffer.view = (debuggerInspector.renderer.framebufferIndex >= 0);
      }
-@@ -2749,6 +3223,25 @@
+@@ -2749,6 +3435,25 @@ namespace RT64 {
          extended.renderToRAM = renderToRAM;
      }
  
@@ -970,7 +2186,7 @@ diff --git a/src/hle/rt64_workload_queue.cpp b/src/hle/rt64_workload_queue.cpp
  #define ENABLE_HIGH_RESOLUTION_RENDERER 1
  
  namespace RT64 {
-@@ -48,9 +55,28 @@
+@@ -48,9 +55,32 @@ namespace RT64 {
          barrierCursor = int(workloads.size()) - 1;
          workloadId = 0;
          lastPresentId = 0;
@@ -983,7 +2199,11 @@ diff --git a/src/hle/rt64_workload_queue.cpp b/src/hle/rt64_workload_queue.cpp
 +        lastFrameShownFbAddress = 0;
 +        frameBeforeShownFbAddress = 0;
 +        lastFrameCut = false;
++        lastFrameEndedNext = false;
 +        heldWorkloadId = 0;
++        emptyEndedFrames = 0;
++        lastShownDrawn = 0;
++        emptyAfterShown = false;
 +#   endif
      }
  
@@ -999,7 +2219,7 @@ diff --git a/src/hle/rt64_workload_queue.cpp b/src/hle/rt64_workload_queue.cpp
          int nextWriteCursor = (writeCursor + 1) % workloads.size();
  
          // Stall the thread until the barrier is lifted if we're trying to write on a workload being used by the GPU.
-@@ -69,6 +95,186 @@
+@@ -69,6 +99,213 @@ namespace RT64 {
          cursorCondition.notify_all();
      }
  
@@ -1049,7 +2269,7 @@ diff --git a/src/hle/rt64_workload_queue.cpp b/src/hle/rt64_workload_queue.cpp
 +    //   frame's offscreen pass, the setup's warm-up, a pause), once it has as many workloads that draw as the frame
 +    //   before had, after HeldFrameLimit, or once the game waits for a free present (presentWaiting()), as it can't
 +    //   queue the rest then, and at once where the thread that queues the workloads is what waits, for the same
-+    //   reason: Pokémon Snap's port waits for each list's workload before its game goes on, and the camera check after
++    //   reason: Pok├⌐mon Snap's port waits for each list's workload before its game goes on, and the camera check after
 +    //   a course, a list of offscreen passes alone for each photo's thumbnail, sat out HeldFrameLimit twice a photo,
 +    //   gaps of 430-930 ms where the game drew nothing. A present that shows the frame before can come in the
 +    //   middle of the next one, and a frame ended there was drawn in two, each part matched against the whole frame
@@ -1076,6 +2296,7 @@ diff --git a/src/hle/rt64_workload_queue.cpp b/src/hle/rt64_workload_queue.cpp
 +        bool writerWaited = false;
 +        bool offscreen = false;
 +        uint32_t drawnCount = 0;
++        const bool drawnEndsAtEmpty = lastFrameEndedNext && (lastFrameDrawnCount > 0) && (emptyEndedFrames >= EmptyEndedFrames);
 +        for (int c = startCursor; c != writeCursor; c = (c + 1) % queueSize) {
 +            const Workload &workload = workloads[c];
 +            if (workload.paused) {
@@ -1091,6 +2312,10 @@ diff --git a/src/hle/rt64_workload_queue.cpp b/src/hle/rt64_workload_queue.cpp
 +            count++;
 +            if (workload.fbPairCount > 0) {
 +                drawnCount++;
++            }
++            else if (drawnEndsAtEmpty && drawsShown && (shownFbAddress != lastFrameShownFbAddress)) {
++                end = GameFrameEnd::Drawn;
++                return count;
 +            }
 +
 +            offscreen = offscreen || workload.offscreenOnly;
@@ -1109,6 +2334,28 @@ diff --git a/src/hle/rt64_workload_queue.cpp b/src/hle/rt64_workload_queue.cpp
 +
 +                        waitedFor = true;
 +                    }
++                }
++
++                // Once the last frame ended only at this one's first workload (or here), its present wasn't queued before
++                // the next frame began, and a frame ends where it has drawn a framebuffer the VI shows other than the one
++                // the frame before drew, in as many workloads that draw as the frame before had. Held for the next
++                // frame's first workload, each frame was drawn a game frame late: Turok 2, whose three framebuffers the
++                // VI shows two frames behind the one the game draws, ended every frame there, and its view showed a
++                // turn on the stick 100-170 ms after the game had turned it. A frame with more workloads than the one
++                // before is cut there and its rest drawn as the frame after it, as at a wait (lastFrameCut).
++                //
++                // A game that ends each frame with a workload that draws nothing, right after its last that draws the
++                // framebuffer the VI shows (emptyEndedFrames), has its frames end there instead (above), however many
++                // workloads they draw in: Mario Party 3's Parasol Plummet draws each frame in two RSP tasks, or three,
++                // and an empty one, the count changing every second or so as the players fall. By the count, a frame of
++                // three after frames of two was cut after its second, its third drawn as a game frame of its own, and a
++                // frame of two after frames of three was held for a third until the next frame began. Each was a frame
++                // shown twice or one skipped, and the wall the players fall past stopped or stepped twice as far.
++                if (!drawnEndsAtEmpty && lastFrameEndedNext && workload.drawsShown && (lastFrameDrawnCount > 0) &&
++                    (shownFbAddress != lastFrameShownFbAddress) && (drawnCount >= lastFrameDrawnCount))
++                {
++                    end = GameFrameEnd::Drawn;
++                    return count;
 +                }
 +            }
 +
@@ -1159,7 +2406,7 @@ diff --git a/src/hle/rt64_workload_queue.cpp b/src/hle/rt64_workload_queue.cpp
 +    // it draws to a framebuffer the VI shows, and which, or is an offscreen pass, and each framebuffer it draws to as
 +    // address/width. Called with cursorMutex held.
 +    void WorkloadQueue::logGameFrame(int startCursor, uint32_t count, GameFrameEnd end) const {
-+        static const char *EndNames[] = { "present", "next", "wait", "held", "full", "paused" };
++        static const char *EndNames[] = { "present", "next", "wait", "held", "full", "paused", "drawn" };
 +        const long long ms = logTime();
 +        uint32_t drawnCount = 0;
 +        for (uint32_t i = 0; i < count; i++) {
@@ -1186,7 +2433,7 @@ diff --git a/src/hle/rt64_workload_queue.cpp b/src/hle/rt64_workload_queue.cpp
      void WorkloadQueue::repeatLastWorkload() {
          {
              const std::scoped_lock lock(cursorMutex);
-@@ -92,6 +298,23 @@
+@@ -92,6 +329,23 @@ namespace RT64 {
      }
  
      void WorkloadQueue::waitForWorkloadId(uint64_t waitId) {
@@ -1210,7 +2457,7 @@ diff --git a/src/hle/rt64_workload_queue.cpp b/src/hle/rt64_workload_queue.cpp
          std::unique_lock<std::mutex> workloadLock(workloadIdMutex);
          workloadIdCondition.wait(workloadLock, [&]() {
              return (waitId <= workloadId) || !threadsRunning;
-@@ -101,6 +324,14 @@
+@@ -101,6 +355,14 @@ namespace RT64 {
      void WorkloadQueue::setup(const External &ext) {
          this->ext = ext;
  
@@ -1225,7 +2472,7 @@ diff --git a/src/hle/rt64_workload_queue.cpp b/src/hle/rt64_workload_queue.cpp
          rspProcessor = std::make_unique<RSPProcessor>(ext.device);
          vertexProcessor = std::make_unique<VertexProcessor>(ext.device);
          framebufferRenderer = std::make_unique<FramebufferRenderer>(ext.workloadGraphicsWorker, true, ext.createdGraphicsAPI, ext.shaderLibrary);
-@@ -114,12 +345,19 @@
+@@ -114,16 +376,23 @@ namespace RT64 {
  
          threadsRunning = true;
          renderThread = new std::thread(&WorkloadQueue::renderThreadLoop, this);
@@ -1245,7 +2492,50 @@ diff --git a/src/hle/rt64_workload_queue.cpp b/src/hle/rt64_workload_queue.cpp
          framebufferRenderer->updateMultisampling();
      }
  
-@@ -242,6 +480,12 @@
+-    void WorkloadQueue::threadConfigurationUpdate(hlslpp::uint2 viFbSize, WorkloadConfiguration &workloadConfig) {
++    void WorkloadQueue::threadConfigurationUpdate(hlslpp::uint2 viFbSize, float viPixelAspect, WorkloadConfiguration &workloadConfig) {
+         const std::scoped_lock lock(ext.sharedResources->configurationMutex);
+         const bool sizeChanged = ext.sharedResources->swapChainSizeChanged;
+         ext.sharedResources->swapChainSizeChanged = false;
+@@ -133,14 +402,17 @@ namespace RT64 {
+         const uint32_t MinimumReferenceHeight = 60;
+         const uint32_t referenceHeight = (viFbSize[1] > 0) ? std::max(viFbSize[1], MinimumReferenceHeight) : 240;
+ 
+-        // Compute the aspect ratio to be used for the frame.
++        // Compute the aspect ratio to be used for the frame. The ratios are the framebuffer's, in its own pixels: a
++        // ratio the TV shows (the window's, a manual target) is divided by the shape of those pixels, so a 512x240
++        // framebuffer (0.625) is 4:3 in a 4:3 window and widened under Expand by as much as a 320x240 one is.
+         workloadConfig.aspectRatioSource = (viFbSize[1] > 0) ? float(viFbSize[0]) / float(viFbSize[1]) : (4.0f / 3.0f);
++        const float pixelAspect = (viFbSize[1] > 0) ? viPixelAspect : 1.0f;
+ 
+         const auto ratioMode = ext.sharedResources->userConfig.aspectRatio;
+         switch (ratioMode) {
+         case UserConfiguration::AspectRatio::Expand:
+             if ((ext.sharedResources->swapChainWidth > 0) && (ext.sharedResources->swapChainHeight > 0)) {
+-                const float derivedRatioTarget = float(ext.sharedResources->swapChainWidth) / float(ext.sharedResources->swapChainHeight);
++                const float derivedRatioTarget = float(ext.sharedResources->swapChainWidth) / float(ext.sharedResources->swapChainHeight) / pixelAspect;
+                 workloadConfig.aspectRatioTarget = std::max(derivedRatioTarget, workloadConfig.aspectRatioSource);
+             }
+             else {
+@@ -149,7 +421,7 @@ namespace RT64 {
+ 
+             break;
+         case UserConfiguration::AspectRatio::Manual:
+-            workloadConfig.aspectRatioTarget = float(ext.sharedResources->userConfig.aspectTarget);
++            workloadConfig.aspectRatioTarget = float(ext.sharedResources->userConfig.aspectTarget) / pixelAspect;
+             break;
+         case UserConfiguration::AspectRatio::Original:
+         default:
+@@ -165,7 +437,7 @@ namespace RT64 {
+             break;
+         case UserConfiguration::AspectRatio::Manual:
+             if ((ext.sharedResources->swapChainWidth > 0) && (ext.sharedResources->swapChainHeight > 0)) {
+-                const float reducedExtTarget = float(ext.sharedResources->userConfig.extAspectTarget) - workloadConfig.aspectRatioSource;
++                const float reducedExtTarget = float(ext.sharedResources->userConfig.extAspectTarget) / pixelAspect - workloadConfig.aspectRatioSource;
+                 const float reducedDisplayTarget = workloadConfig.aspectRatioTarget - workloadConfig.aspectRatioSource;
+                 if ((reducedExtTarget > 0.0f) && (reducedDisplayTarget > 0.0f)) {
+                     workloadConfig.extAspectPercentage = std::clamp((reducedExtTarget / reducedDisplayTarget), 0.0f, 1.0f);
+@@ -242,6 +514,12 @@ namespace RT64 {
          // Store the rate that was chosen for the configuration.
          ext.sharedResources->targetRate = workloadConfig.targetRate;
  
@@ -1258,7 +2548,7 @@ diff --git a/src/hle/rt64_workload_queue.cpp b/src/hle/rt64_workload_queue.cpp
  #   if RT_ENABLED
          workloadConfig.raytracingEnabled = rtEnabled;
  
-@@ -263,10 +507,27 @@
+@@ -263,10 +541,28 @@ namespace RT64 {
              {
                  // Wait until the other queue has stopped using the interpolated color targets.
                  std::unique_lock<std::mutex> interpolatedLock(ext.sharedResources->interpolatedMutex);
@@ -1276,6 +2566,7 @@ diff --git a/src/hle/rt64_workload_queue.cpp b/src/hle/rt64_workload_queue.cpp
 +                    counters.available = 0;
 +                    counters.presented = counters.count;
 +                    counters.skipped = true;
++                    counters.shown = false;
 +                }
 +#           else
                  InterpolatedFrameCounters &curFrameCounters = ext.sharedResources->interpolatedFrames[ext.sharedResources->interpolatedFramesIndex];
@@ -1286,7 +2577,7 @@ diff --git a/src/hle/rt64_workload_queue.cpp b/src/hle/rt64_workload_queue.cpp
              }
  
              std::scoped_lock<std::mutex> managerLock(ext.sharedResources->managerMutex);
-@@ -297,7 +558,7 @@
+@@ -297,7 +593,7 @@ namespace RT64 {
      
      void WorkloadQueue::threadRenderFrame(GameFrame &curFrame, const GameFrame &prevFrame, const WorkloadConfiguration &workloadConfig,
          const DebuggerRenderer &debuggerRenderer, const DebuggerCamera &debuggerCamera, float curFrameWeight, float prevFrameWeight,
@@ -1295,7 +2586,21 @@ diff --git a/src/hle/rt64_workload_queue.cpp b/src/hle/rt64_workload_queue.cpp
          uint32_t overrideTargetModifier, bool uploadVelocity, bool uploadExtras, bool interpolateTiles, bool interpolateLookAts)
      {
  #   if ENABLE_HIGH_RESOLUTION_RENDERER
-@@ -390,6 +651,9 @@
+@@ -308,6 +604,13 @@ namespace RT64 {
+ 
+         rendererCPUProfiler.start();
+ 
++        // RT64_FRAME_DUMP's draws.bin: the frame drawn now, which the framebuffer renderer's draws go under. Here, apart
++        // from the lines around the call that draws it, which games' own changes to RT64 change.
++        FrameDump *frameDump = FrameDump::get();
++        if (frameDump != nullptr) {
++            frameDump->addRenderedFrame(curFrameWeight);
++        }
++
+         const bool aspectRatioAdjustment = (abs(workloadConfig.aspectRatioScale - 1.0f) > 1e-6f);
+         const bool processProjections = aspectRatioAdjustment || prevFrame.matched|| curFrame.isDebuggerCameraEnabled(*this);
+         bool uploadProjections = false;
+@@ -390,6 +693,9 @@ namespace RT64 {
                  rspParams.outputBuffers = &workload.outputBuffers;
                  rspParams.prevFrameWeight = prevFrameWeight;
                  rspParams.curFrameWeight = curFrameWeight;
@@ -1305,7 +2610,7 @@ diff --git a/src/hle/rt64_workload_queue.cpp b/src/hle/rt64_workload_queue.cpp
                  rspProcessor->process(rspParams);
              }
  
-@@ -404,6 +668,9 @@
+@@ -404,6 +710,9 @@ namespace RT64 {
                  vertexParams.outputBuffers = &workload.outputBuffers;
                  vertexParams.curFrameWeight = curFrameWeight;
                  vertexParams.prevFrameWeight = prevFrameWeight;
@@ -1315,7 +2620,7 @@ diff --git a/src/hle/rt64_workload_queue.cpp b/src/hle/rt64_workload_queue.cpp
                  vertexProcessor->process(vertexParams);
              }
  
-@@ -431,6 +698,17 @@
+@@ -431,6 +740,17 @@ namespace RT64 {
                      nativeColorWidth = colorImg.width;
                      nativeColorHeight = fbPair.drawColorRect.bottom(true);
  
@@ -1333,7 +2638,44 @@ diff --git a/src/hle/rt64_workload_queue.cpp b/src/hle/rt64_workload_queue.cpp
                      // BAR: the height is the lowest pixel any draw in this pair reached, which is too
                      // little once a layer is magnified past what the game drew. The pause screen's pair
                      // ends at y=225 (its backdrop quad's bottom, before Cover magnifies it), or lower when
-@@ -572,8 +850,10 @@
+@@ -454,6 +774,36 @@ namespace RT64 {
+                         nativeColorHeight = viHeight;
+                     }
+ 
++#               if RT64_INTERPOLATE_RECT_SCROLLS
++                    // So does a rect the frames between draw between where the game frame before drew it and where this
++                    // one does (rectMoves): the height is at least the bottom the frame before drew it to, inside its
++                    // scissor. A pass of rects alone has no viewport to go by: Mario Party 2 draws a minigame's title, as
++                    // its bubble rises in at the minigame's intro, in a pass of its own of one rect a letter, and with the
++                    // height at the letters' bottom in each game frame, the frames between cut their last rows off along
++                    // a straight line, where the letters' bottom had risen to.
++                    if (prevFrame.matched && curFrame.frameMap.workloads[curFrame.workloads[w]].mapped) {
++                        const std::vector<hlslpp::float4> &rectMoves = curFrame.frameMap.workloads[curFrame.workloads[w]].rectMoves;
++                        for (uint32_t p = 0; (p < fbPair.projectionCount) && !rectMoves.empty(); p++) {
++                            const Projection &proj = fbPair.projections[p];
++                            for (uint32_t d = 0; d < proj.gameCallCount; d++) {
++                                const DrawCall &call = proj.gameCalls[d].callDesc;
++                                if ((call.callIndex >= rectMoves.size()) || call.scissorRect.isNull()) {
++                                    continue;
++                                }
++
++                                const float moveBottom = rectMoves[call.callIndex].w;
++                                if (moveBottom <= 0.0f) {
++                                    continue;
++                                }
++
++                                const int32_t bottomBefore = int32_t(std::ceil(float(call.rect.lry) / 4.0f + moveBottom));
++                                const int32_t drawnBefore = std::min(bottomBefore, call.scissorRect.bottom(true));
++                                nativeColorHeight = std::max(nativeColorHeight, uint32_t(std::max(0, drawnBefore)));
++                            }
++                        }
++                    }
++#               endif
++
+                     // When the target is much bigger than the reference height, we reduce the resolution scaling (but clamped to 1.0).
+                     const uint32_t heightThreshold = (workload.viFbSize[1] > 0) ? ((workload.viFbSize[1] * 3) / 2) : 360;
+                     uint32_t downsampleMultiplier = workloadConfig.downsampleMultiplier;
+@@ -572,8 +922,10 @@ namespace RT64 {
                          colorFb->readHeight = 0;
                      }
  
@@ -1345,7 +2687,7 @@ diff --git a/src/hle/rt64_workload_queue.cpp b/src/hle/rt64_workload_queue.cpp
                          if (dummyDepthTarget == nullptr) {
                              dummyDepthTarget = std::make_unique<RenderTarget>(0, Framebuffer::Type::Depth, targetManager.multisampling, targetManager.usesHDR);
                              dummyDepthTarget->setupDepth(ext.workloadGraphicsWorker, rtWidth, rtHeight);
-@@ -586,6 +866,7 @@
+@@ -586,6 +938,7 @@ namespace RT64 {
                          if (colorTarget != nullptr) {
                              colorDepthPairs.emplace_back(colorTarget, dummyDepthTarget.get());
                          }
@@ -1353,7 +2695,7 @@ diff --git a/src/hle/rt64_workload_queue.cpp b/src/hle/rt64_workload_queue.cpp
                      }
                      else if (depthTarget != nullptr) {
                          if (colorTarget != nullptr) {
-@@ -610,6 +891,10 @@
+@@ -610,6 +963,10 @@ namespace RT64 {
                  }
              }
  
@@ -1364,7 +2706,7 @@ diff --git a/src/hle/rt64_workload_queue.cpp b/src/hle/rt64_workload_queue.cpp
              for (RenderTarget *renderTarget : resizedTargets) {
                  renderFramebufferManager->destroyAllWithRenderTarget(renderTarget);
              }
-@@ -628,6 +913,9 @@
+@@ -628,6 +985,9 @@ namespace RT64 {
              for (uint32_t f = 0; f < fbPairCount; f++) {
                  const FramebufferPair &fbPair = workload.fbPairs[f];
                  fbManager.performDiscards(fbPair.startFbDiscards);
@@ -1374,7 +2716,7 @@ diff --git a/src/hle/rt64_workload_queue.cpp b/src/hle/rt64_workload_queue.cpp
              }
              
              // Add all framebuffer pairs to the framebuffer renderer and setup the operations.
-@@ -644,7 +932,12 @@
+@@ -644,7 +1004,12 @@ namespace RT64 {
              for (uint32_t f = 0; f < fbPairCount; f++) {
                  const FramebufferPair &fbPair = workload.fbPairs[f];
                  if (getTargetsFromPair(f)) {
@@ -1388,7 +2730,7 @@ diff --git a/src/hle/rt64_workload_queue.cpp b/src/hle/rt64_workload_queue.cpp
                      FramebufferRenderer::DrawParams drawParams;
                      drawParams.worker = ext.workloadGraphicsWorker;
                      drawParams.fbStorage = &fbStorage;
-@@ -664,7 +957,8 @@
+@@ -664,10 +1029,15 @@ namespace RT64 {
                      drawParams.rtEnabled = workloadConfig.raytracingEnabled;
                      drawParams.submissionFrame = workload.submissionFrame;
                      drawParams.deltaTimeMs = deltaTimeMs;
@@ -1398,7 +2740,14 @@ diff --git a/src/hle/rt64_workload_queue.cpp b/src/hle/rt64_workload_queue.cpp
                      drawParams.postBlendNoise = workloadConfig.postBlendNoise;
                      drawParams.postBlendNoiseNegative = workloadConfig.postBlendNoiseNegative;
                      drawParams.maxGameCall = std::min(gameCallCountMax - gameCallCursor, fbPair.gameCallCount);
-@@ -730,7 +1024,7 @@
++                    if (prevFrame.matched && curFrame.frameMap.workloads[curFrame.workloads[w]].mapped) {
++                        drawParams.rectMoves = &curFrame.frameMap.workloads[curFrame.workloads[w]].rectMoves;
++                        drawParams.curFrameWeight = curFrameWeight;
++                    }
+                     framebufferRenderer->addFramebuffer(drawParams);
+                 }
+                 
+@@ -730,7 +1100,7 @@ namespace RT64 {
              ext.workloadGraphicsWorker->commandList->begin();
              ext.workloadGraphicsWorker->commandList->resetQueryPool(queryPool.get(), 0, 2);
              ext.workloadGraphicsWorker->commandList->writeTimestamp(queryPool.get(), 0);
@@ -1407,7 +2756,7 @@ diff --git a/src/hle/rt64_workload_queue.cpp b/src/hle/rt64_workload_queue.cpp
              framebufferRenderer->recordSetup(ext.workloadGraphicsWorker, bufferUploaders, processRSP ? rspProcessor.get() : nullptr, processWorldVertices ? vertexProcessor.get() : nullptr, &workload.outputBuffers, workloadConfig.raytracingEnabled);
              
              // Record all framebuffer pairs.
-@@ -890,7 +1184,7 @@
+@@ -890,7 +1260,7 @@ namespace RT64 {
                      }
  
                      // Do the resolve if using MSAA while target override is active and we're on the correct framebuffer pair index.
@@ -1416,7 +2765,7 @@ diff --git a/src/hle/rt64_workload_queue.cpp b/src/hle/rt64_workload_queue.cpp
                          overrideTarget->resize(ext.workloadGraphicsWorker, colorTarget->width, colorTarget->height);
                          overrideTarget->resolveFromTarget(ext.workloadGraphicsWorker, colorTarget, ext.shaderLibrary);
                      }
-@@ -926,15 +1220,30 @@
+@@ -926,15 +1296,30 @@ namespace RT64 {
              framebufferRenderer->waitForUploaders();
              ext.workloadGraphicsWorker->execute();
              ext.workloadGraphicsWorker->wait();
@@ -1447,7 +2796,7 @@ diff --git a/src/hle/rt64_workload_queue.cpp b/src/hle/rt64_workload_queue.cpp
          }
  
          if ((overrideTarget != nullptr) && !usingMSAA) {
-@@ -962,6 +1271,11 @@
+@@ -962,6 +1347,28 @@ namespace RT64 {
          workloadIdCondition.notify_all();
      }
  
@@ -1456,14 +2805,45 @@ diff --git a/src/hle/rt64_workload_queue.cpp b/src/hle/rt64_workload_queue.cpp
 +        return (id <= workloadId);
 +    }
 +
++    // Waits, for at most timeout, until the frame the workload thread is drawing has its first display frame drawn, if it
++    // is newer than shownWorkloadId and hasn't yet. Whether there was such a frame (PresentQueue::threadPresent()'s
++    // caller says why it waits).
++    bool WorkloadQueue::waitForDrawingFrame(uint64_t shownWorkloadId, std::chrono::microseconds timeout) {
++        std::unique_lock<std::mutex> workloadLock(workloadIdMutex);
++        const uint64_t drawingId = drawingWorkloadId;
++        if ((drawingId <= shownWorkloadId) || (drawingId <= workloadId)) {
++            return false;
++        }
++
++        workloadIdCondition.wait_for(workloadLock, timeout, [&]() {
++            return (workloadId >= drawingId) || !threadsRunning;
++        });
++
++        return true;
++    }
++
      void WorkloadQueue::renderThreadLoop() {
          Thread::setCurrentThreadName("RT64 Workload");
  
-@@ -972,22 +1286,82 @@
+@@ -972,56 +1379,233 @@ namespace RT64 {
          uint32_t displayRateForTicks = 0;
          int processCursor = -1;
          bool frameReduction = false;
 +        uint32_t frameWorkloadCount = 0;
++#   if RT64_GAME_FRAME_WORKLOADS
++        // A frame that ended as soon as it was drawn (GameFrameEnd::Drawn) whose rest comes as the frame after it (frameRest)
++        // is drawn again with its rest, as one frame (mergeRest): the first workload of each of the last two frames drawn,
++        // the ticks as they were before the last one, and whether the frame drawn ended so (the writer is then kept short
++        // of the frame before it, which a frame drawn again is matched against).
++        int lastFrameCursor = -1;
++        int frameBeforeCursor = -1;
++        bool lastFrameDrawnEnd = false;
++        bool mergeRest = false;
++        bool keepFrameBefore = false;
++        int64_t lastFrameLogicalTicks = 0;
++        int64_t lastFrameDisplayTicks = 0;
++        bool lastFrameReduction = false;
++#   endif
          while (threadsRunning) {
              {
 +                // With RT64_GAME_FRAME_WORKLOADS the workloads of a game frame are drawn together once it has ended
@@ -1510,6 +2890,26 @@ diff --git a/src/hle/rt64_workload_queue.cpp b/src/hle/rt64_workload_queue.cpp
 +                        const Workload &frameWorkload = workloads[(threadCursor + i) % workloads.size()];
 +                        drawnCount += (frameWorkload.fbPairCount > 0) ? 1 : 0;
 +                        shownFbAddress = frameWorkload.drawsShown ? frameWorkload.shownFbAddress : shownFbAddress;
++
++                        // Whether the game ends its frames with a workload that draws nothing (emptyEndedFrames): one that
++                        // draws nothing right after one that draws the framebuffer the VI shows counts a frame so ended, and
++                        // one that draws that framebuffer again after it, or another with none between, starts the count
++                        // over.
++                        if (frameWorkload.fbPairCount == 0) {
++                            if ((lastShownDrawn != 0) && !emptyAfterShown) {
++                                emptyAfterShown = true;
++                                emptyEndedFrames = std::min(emptyEndedFrames + 1, EmptyEndedFrames);
++                            }
++                        }
++                        else if (frameWorkload.drawsShown) {
++                            const bool sameShown = (frameWorkload.shownFbAddress == lastShownDrawn);
++                            if ((lastShownDrawn != 0) && (emptyAfterShown == sameShown)) {
++                                emptyEndedFrames = 0;
++                            }
++
++                            lastShownDrawn = frameWorkload.shownFbAddress;
++                            emptyAfterShown = false;
++                        }
 +                    }
 +
 +                    const bool frameRest = lastFrameCut && (shownFbAddress != 0) && (shownFbAddress == lastFrameShownFbAddress) &&
@@ -1523,11 +2923,44 @@ diff --git a/src/hle/rt64_workload_queue.cpp b/src/hle/rt64_workload_queue.cpp
 +                        lastFrameShownFbAddress = shownFbAddress;
 +                    }
 +
-+                    lastFrameCut = ((frameEnd == GameFrameEnd::Wait) || (frameEnd == GameFrameEnd::HeldLimit) || (frameEnd == GameFrameEnd::QueueFull));
-+#               endif
++                    lastFrameCut = ((frameEnd == GameFrameEnd::Wait) || (frameEnd == GameFrameEnd::HeldLimit) || (frameEnd == GameFrameEnd::QueueFull) ||
++                        (frameEnd == GameFrameEnd::Drawn));
++                    lastFrameEndedNext = (frameEnd == GameFrameEnd::NextFrame) || (frameEnd == GameFrameEnd::Drawn);
++
++                    // The rest of a frame that ended once drawn, with no present queued between them (so none showed the
++                    // frame cut short), is drawn with the frame, as one: the frame's workloads are still there, as the
++                    // writer was kept short of the frame before it. Drawn alone, its rest was a game frame of its own,
++                    // matched against the frame cut short and interpolated on its own, and the frame cut short was never
++                    // shown: Mario Party 3's Frigid Bridges draws its four players' views in turn, the fourth's water
++                    // after its view, and a frame cut before that water, or before the fourth view, showed that quarter
++                    // black with the water drawn over it, or its water opaque, for a frame (Drawn's count above).
++                    const uint32_t queueSize = uint32_t(workloads.size());
++                    const uint32_t restCount = frameWorkloadCount;
++                    mergeRest = frameRest && lastFrameDrawnEnd && (lastFrameCursor >= 0) && (frameBeforeCursor >= 0) &&
++                        (workloads[(threadCursor + queueSize - 1) % queueSize].presentId == workloads[threadCursor].presentId);
++                    if (mergeRest) {
++                        const uint32_t cutCount = (uint32_t(threadCursor) + queueSize - uint32_t(lastFrameCursor)) % queueSize;
++                        if (frameLog) {
++                            fprintf(stderr, "MR from=%llu cut=%u rest=%u\n", (unsigned long long)(workloads[lastFrameCursor].workloadId), cutCount, restCount);
++                        }
++
++                        processCursor = lastFrameCursor;
++                        frameWorkloadCount = cutCount + restCount;
++                    }
++                    else {
++                        processCursor = threadCursor;
++                        frameBeforeCursor = lastFrameCursor;
++                        lastFrameCursor = threadCursor;
++                    }
++
++                    lastFrameDrawnEnd = (frameEnd == GameFrameEnd::Drawn);
++                    keepFrameBefore = lastFrameDrawnEnd;
++                    threadCursor = (threadCursor + restCount) % queueSize;
++#               else
                      processCursor = threadCursor;
 -                    threadCursor = (threadCursor + 1) % workloads.size();
 +                    threadCursor = (threadCursor + frameWorkloadCount) % workloads.size();
++#               endif
                  }
              }
  
@@ -1538,23 +2971,49 @@ diff --git a/src/hle/rt64_workload_queue.cpp b/src/hle/rt64_workload_queue.cpp
 +                    ext.sharedResources->prebuildWaits++;
 +                }
 +
++#           if RT64_GAME_FRAME_WORKLOADS
++                // A frame drawn again with its rest takes the frame's place: its ticks as they were before it.
++                if (mergeRest) {
++                    logicalTicks = lastFrameLogicalTicks;
++                    displayTicks = lastFrameDisplayTicks;
++                    frameReduction = lastFrameReduction;
++                }
++                else {
++                    lastFrameLogicalTicks = logicalTicks;
++                    lastFrameDisplayTicks = displayTicks;
++                    lastFrameReduction = frameReduction;
++                }
++                // A frame drawn again with its rest (mergeRest) takes the frame's place, against the frame before it.
++                const bool advanceFrame = !mergeRest;
++#           else
++                const bool advanceFrame = true;
++#           endif
++
                  std::unique_lock<std::mutex> threadLock(threadMutex);
                  Workload &workload = workloads[processCursor];
 +                const Workload &lastWorkload = workloads[(processCursor + frameWorkloadCount - 1) % workloads.size()];
                  ext.presentQueue->waitForPresentId(workload.presentId);
  
                  if (!threadsRunning) {
-@@ -996,22 +1370,27 @@
+                     continue;
+                 }
  
++                // Past the wait for the present before it, so a present after it can wait for it (waitForDrawingFrame()).
++                drawingWorkloadId = lastWorkload.workloadId;
++
                  ElapsedTimer workloadTimer;
                  workloadProfiler.start();
 -                threadConfigurationUpdate(workload.viFbSize, workloadConfig);
-+                threadConfigurationUpdate(lastWorkload.viFbSize, workloadConfig);
++                threadConfigurationUpdate(lastWorkload.viFbSize, lastWorkload.viPixelAspect, workloadConfig);
  
                  // FIXME: This is a very hacky way to find out if we need to advance the frame if the workload was paused for the first time.
                  if (!workload.paused || (!gameFrames[curFrameIndex].workloads.empty() && (gameFrames[curFrameIndex].workloads[0] != (uint32_t)processCursor))) {
-                     prevFrameIndex = curFrameIndex;
-                     curFrameIndex = (curFrameIndex + 1) % gameFrames.size();
+-                    prevFrameIndex = curFrameIndex;
+-                    curFrameIndex = (curFrameIndex + 1) % gameFrames.size();
++                    if (advanceFrame) {
++                        prevFrameIndex = curFrameIndex;
++                        curFrameIndex = (curFrameIndex + 1) % gameFrames.size();
++                    }
                  }
 -                
 -                // TODO: The frame detection needs to be more elaborate than just matching one workload to one frame.
@@ -1576,9 +3035,32 @@ diff --git a/src/hle/rt64_workload_queue.cpp b/src/hle/rt64_workload_queue.cpp
                  RenderTargetKey interpolationTargetKey;
 +                uint32_t interpolationTargetWorkload = 0;
                  int32_t interpolationTargetFbPairIndex = -1;
++                // The color images go to the present queue (colorImageAddressVector) once the frame's first display frame is
++                // drawn, below, not here: a present that took them now chose a framebuffer this frame is about to draw, which
++                // the presentation's SkipBuffering shows, and read it while this thread drew it. Turok 2's map, drawn in the
++                // frame's second workload after the level, was missing from 3-10% of the frames shown while it was open.
++                thread_local std::vector<uint32_t> frameColorImages;
++
++                // The framebuffer the frame shows: the last one its workloads draw that the VI has shown. It alone is the
++                // frame's interpolation target where it is one, not an earlier color image of the frame's, which may be
++                // another framebuffer the VI shows that the game draws a picture of its own into first. Mario Golf, as a
++                // putt's aim turns, draws the course alone into the framebuffer it showed two frames before, then the whole
++                // picture into a third. That one's interpolationEnabled was off (no present had shown it of late) and the
++                // course alone's on, so the frame and the one drawn after it were drawn from the course alone, without the
++                // golfer, the HUD or the aim's grid. The present's SkipBuffering shows it too (colorImageShownAddress).
++                uint32_t frameShownAddress = 0;
++#               if RT64_GAME_FRAME_WORKLOADS
++                for (uint32_t w = 0; w < frameWorkloadCount; w++) {
++                    const Workload &frameWorkload = workloads[workloadIndices[w]];
++                    frameShownAddress = frameWorkload.drawsShown ? frameWorkload.shownFbAddress : frameShownAddress;
++                }
++#               endif
++
                  {
                      std::scoped_lock<std::mutex> managerLock(ext.sharedResources->managerMutex);
-@@ -1020,8 +1399,9 @@
+                     FramebufferManager &fbManager = ext.sharedResources->framebufferManager;
+-                    std::vector<uint32_t> &colorVector = ext.sharedResources->colorImageAddressVector;
++                    std::vector<uint32_t> &colorVector = frameColorImages;
                      std::unordered_set<uint32_t> &colorSet = ext.sharedResources->colorImageAddressSet;
                      colorVector.clear();
                      colorSet.clear();
@@ -1590,7 +3072,17 @@ diff --git a/src/hle/rt64_workload_queue.cpp b/src/hle/rt64_workload_queue.cpp
                          bool interpolationCandidate = fbPair.earlyPresentCandidate();
                          if (fbPair.drawColorRect.isEmpty()) {
                              continue;
-@@ -1049,6 +1429,7 @@
+@@ -1043,12 +1627,17 @@ namespace RT64 {
+                             continue;
+                         }
+ 
++                        if ((frameShownAddress != 0) && (colorImg.address != frameShownAddress)) {
++                            continue;
++                        }
++
+                         Framebuffer *interpolationFb = fbManager.find(colorImg.address);
+                         if ((interpolationFb != nullptr) && interpolationFb->interpolationEnabled) {
+                             interpolationTargetKey.fbType = Framebuffer::Type::Color;
                              interpolationTargetKey.address = fbPair.colorImage.address;
                              interpolationTargetKey.siz = fbPair.colorImage.siz;
                              interpolationTargetKey.width = fbPair.colorImage.width;
@@ -1598,7 +3090,7 @@ diff --git a/src/hle/rt64_workload_queue.cpp b/src/hle/rt64_workload_queue.cpp
                              interpolationTargetFbPairIndex = f;
                          }
                      }
-@@ -1063,6 +1444,11 @@
+@@ -1063,6 +1652,11 @@ namespace RT64 {
                  bool tileInterpolationUsed = false;
                  bool lookAtInterpolationUsed = false;
                  if (requiresFrameMatching) {
@@ -1610,7 +3102,24 @@ diff --git a/src/hle/rt64_workload_queue.cpp b/src/hle/rt64_workload_queue.cpp
                      matchingProfiler.reset();
                      matchingProfiler.start();
                      curFrame.match(ext.workloadGraphicsWorker, *this, prevFrame, ext.workloadVelocityUploader, velocityUploaderUsed, tileInterpolationUsed, lookAtInterpolationUsed);
-@@ -1085,29 +1471,32 @@
+@@ -1071,6 +1665,16 @@ namespace RT64 {
+ 
+                     const bool displayRateAboveOriginal = (workload.viOriginalRate > 0) && (workloadConfig.targetRate > workload.viOriginalRate);
+                     generateInterpolatedFrames = !workload.paused && displayRateAboveOriginal && !interpolationTargetKey.isEmpty();
++#               if defined(__EMSCRIPTEN__)
++                    // A hidden page presents nothing (PresentQueue::threadLoop()), so nothing holds this thread to the presents
++                    // in flight, and the frames interpolated for presents that are skipped went to the GPU all the same, one per
++                    // slot of the display's rate. Firefox takes whatever a page submits, and on a busy GPU its GPU process queued
++                    // them: Mario Party 1-3's pages, uncapped at 3840x2000 (6 frames a game frame) on an RTX 2070 kept 84-97%
++                    // busy by other work, grew it from 2.1 GB to 9-11 GB while hidden 30 s and drew 0-7 frames a second for
++                    // 25-60 s after they were shown, and Rush 2049's grew to 25.6 GB until WebGPU ran out of memory. So a
++                    // hidden page draws its game's frames only, as at its original rate.
++                    generateInterpolatedFrames = generateInterpolatedFrames && !ext.presentQueue->ext.swapChain->isHidden();
++#               endif
+ 
+                     const bool resetTicks = !generateInterpolatedFrames || (originalRateForTicks != workload.viOriginalRate) || (displayRateForTicks != workloadConfig.targetRate) || !displayRateAboveOriginal;
+                     if (resetTicks) {
+@@ -1085,29 +1689,32 @@ namespace RT64 {
                  uint32_t displayFrames = 1;
                  if (generateInterpolatedFrames) {
                      logicalTicks += workloadConfig.targetRate;
@@ -1649,7 +3158,7 @@ diff --git a/src/hle/rt64_workload_queue.cpp b/src/hle/rt64_workload_queue.cpp
                      ext.sharedResources->interpolatedFramesIndex = ext.sharedResources->interpolatedFramesIndex ^ 1;
                      lastPresentId = workload.presentId;
                  }
-@@ -1121,17 +1510,38 @@
+@@ -1121,17 +1728,41 @@ namespace RT64 {
                  }
  
                  InterpolatedFrameCounters &curFrameCounters = ext.sharedResources->interpolatedFrames[ext.sharedResources->interpolatedFramesIndex];
@@ -1662,8 +3171,11 @@ diff --git a/src/hle/rt64_workload_queue.cpp b/src/hle/rt64_workload_queue.cpp
 +#           endif
                  curFrameCounters.skipped = false;
                  curFrameCounters.presented = 0;
++                curFrameCounters.shown = false;
                  curFrameCounters.available = 0;
                  curFrameCounters.count = displayFrames;
++                curFrameCounters.workloadId = lastWorkload.workloadId;
++                curFrameCounters.interpolationAddress = interpolationTargetKey.address;
 +#           if RT64_GAME_FRAME_WORKLOADS
 +                curInterpolatedLock.unlock();
 +#           endif
@@ -1688,7 +3200,7 @@ diff --git a/src/hle/rt64_workload_queue.cpp b/src/hle/rt64_workload_queue.cpp
                      uint32_t previousSize = uint32_t(interpolatedTargets.size());
                      interpolatedTargets.resize(requiredFrames);
                      for (uint32_t i = previousSize; i < requiredFrames; i++) {
-@@ -1139,7 +1549,7 @@
+@@ -1139,7 +1770,7 @@ namespace RT64 {
                      }
                  }
                  
@@ -1697,10 +3209,16 @@ diff --git a/src/hle/rt64_workload_queue.cpp b/src/hle/rt64_workload_queue.cpp
                  const int64_t setupTimeMicro = workloadTimer.elapsedMicroseconds();
                  const int64_t adjustedTimeWindowMicro = originalTimeMicro - setupTimeMicro;
                  const int64_t maxTimePerFrameMicro = adjustedTimeWindowMicro / displayFrames;
-@@ -1147,6 +1557,21 @@
+@@ -1147,6 +1778,27 @@ namespace RT64 {
                  bool skipWorkloadNow = false;
                  uint32_t targetIndex = 0;
                  uint32_t framesRendered = 0;
++                // RT64_FRAME_DUMP's draws.bin: the game frame as it was paired, and below each frame drawn from it.
++                FrameDump *frameDump = FrameDump::get();
++                if (frameDump != nullptr) {
++                    frameDump->addGameFrame(*this, curFrame);
++                }
++
 +                auto newerWorkloadQueued = [&]() {
 +                    std::scoped_lock<std::mutex> cursorLock(cursorMutex);
 +#               if RT64_GAME_FRAME_WORKLOADS
@@ -1719,7 +3237,7 @@ diff --git a/src/hle/rt64_workload_queue.cpp b/src/hle/rt64_workload_queue.cpp
                  int64_t renderTimeTotalMicro = 0;
                  for (uint32_t frame = 0; (frame < displayFrames) && !skipWorkloadNow; frame++) {
                      // Evaluate if this frame should be skipped. Measure the current time and compare it to what frame is estimated should be have been rendered by now.
-@@ -1155,7 +1580,7 @@
+@@ -1155,7 +1807,7 @@ namespace RT64 {
                          const int64_t expectedTimeMicro = frame * maxTimePerFrameMicro;
                          const int64_t measuredFrameMicro = renderTimeTotalMicro / framesRendered;
                          if ((currentTimeMicro > expectedTimeMicro) || ((currentTimeMicro + measuredFrameMicro) > adjustedTimeWindowMicro)) {
@@ -1728,7 +3246,7 @@ diff --git a/src/hle/rt64_workload_queue.cpp b/src/hle/rt64_workload_queue.cpp
                              skippedFrames = true;
                              continue;
                          }
-@@ -1165,20 +1590,53 @@
+@@ -1165,20 +1817,53 @@ namespace RT64 {
                      uint32_t overrideModifier = 0;
                      if (generateInterpolatedFrames) {
                          prevFrameWeight = std::clamp((workloadConfig.targetRate + displayTicks - logicalTicks) / float(workloadConfig.targetRate), 0.0f, 1.0f);
@@ -1788,7 +3306,7 @@ diff --git a/src/hle/rt64_workload_queue.cpp b/src/hle/rt64_workload_queue.cpp
                                  });
                              }
  
-@@ -1186,7 +1644,7 @@
+@@ -1186,7 +1871,7 @@ namespace RT64 {
                          }
                      }
                      else if (workload.paused) {
@@ -1797,7 +3315,7 @@ diff --git a/src/hle/rt64_workload_queue.cpp b/src/hle/rt64_workload_queue.cpp
                          prevFrameWeight = 1.0f - curFrameWeight;
                      }
                      else {
-@@ -1196,28 +1654,30 @@
+@@ -1196,28 +1881,32 @@ namespace RT64 {
  
                      const bool uploadExtras = (frame == 0) && workloadConfig.raytracingEnabled;
                      if (uploadExtras) {
@@ -1824,6 +3342,8 @@ diff --git a/src/hle/rt64_workload_queue.cpp b/src/hle/rt64_workload_queue.cpp
                      // After one frame is rendered, we indicate the workload has been processed so the present thread can start presenting frames as soon as it can.
                      if (frame == 0) {
 -                        threadAdvanceWorkloadId(workload.workloadId);
++                        ext.sharedResources->colorImageAddressVector = frameColorImages;
++                        ext.sharedResources->colorImageShownAddress = frameShownAddress;
 +                        threadAdvanceWorkloadId(lastWorkload.workloadId);
                      }
  
@@ -1837,7 +3357,7 @@ diff --git a/src/hle/rt64_workload_queue.cpp b/src/hle/rt64_workload_queue.cpp
  
                          {
                              std::scoped_lock<std::mutex> managerLock(ext.sharedResources->interpolatedMutex);
-@@ -1227,7 +1687,7 @@
+@@ -1227,12 +1916,30 @@ namespace RT64 {
  
                          // Add the amount of display ticks that correspond to the remaining frames.
                          if (skipWorkloadNow) {
@@ -1846,7 +3366,30 @@ diff --git a/src/hle/rt64_workload_queue.cpp b/src/hle/rt64_workload_queue.cpp
                          }
  
                          ext.sharedResources->interpolatedCondition.notify_all();
-@@ -1248,8 +1708,43 @@
+                     }
+ 
++#               if defined(__EMSCRIPTEN__)
++                    // The next interpolated frame isn't started while the game's next list is in its full sync
++                    // (SharedQueueResources::listInFullSync), for at most InterpolatedListWaitMs. Its waits for the
++                    // device thread (a readback of a sync to RAM or of the late copy, a buffer made as the draw data
++                    // grows) wait for every WebGPU call sent before them, and an interpolated frame redraws all of a
++                    // game frame's framebuffers, so the list waited for every one this loop drew meanwhile: Mario
++                    // Tennis' page, which syncs to RAM in each of its lists (its rt64 patch), uncapped at 360 Hz drew
++                    // 12-22 a game frame, and each list's full sync waited 30-90 ms behind them. That held its matches
++                    // at 11-16 game frames a second against their 30 (and the frames' rate, which the window above is
++                    // made of, fell with them), and its sound ran short. The frame drawn is presented meanwhile, and
++                    // this loop's own skips go on as they are, since the game forks' patches of RT64 change them: the
++                    // time check skips the next frame if it is late by then, and once one is drawn, the rest go if a
++                    // newer workload came.
++                    if (generateInterpolatedFrames && !skipWorkloadNow && ((frame + 1) < displayFrames)) {
++                        ext.sharedResources->waitForListGPUWaits(InterpolatedListWaitMs);
++                    }
++#               endif
++
+                     framesRendered++;
+                 }
+ 
+@@ -1248,8 +1955,45 @@ namespace RT64 {
  
                  threadConfigurationValidate();
  
@@ -1879,8 +3422,10 @@ diff --git a/src/hle/rt64_workload_queue.cpp b/src/hle/rt64_workload_queue.cpp
                  if (!workload.paused) {
 +#               if RT64_GAME_FRAME_WORKLOADS
 +                    {
++                        // A frame that ended once drawn may be drawn again with its rest (mergeRest), against the frame
++                        // before it: the writer is kept short of that one's first workload too.
 +                        std::scoped_lock<std::mutex> cursorLock(cursorMutex);
-+                        barrierCursor = processCursor;
++                        barrierCursor = (keepFrameBefore && (frameBeforeCursor >= 0)) ? frameBeforeCursor : processCursor;
 +                    }
 +
 +                    cursorCondition.notify_all();
@@ -1893,7 +3438,7 @@ diff --git a/src/hle/rt64_workload_queue.cpp b/src/hle/rt64_workload_queue.cpp
 diff --git a/src/render/rt64_vi_renderer.cpp b/src/render/rt64_vi_renderer.cpp
 --- a/src/render/rt64_vi_renderer.cpp
 +++ b/src/render/rt64_vi_renderer.cpp
-@@ -228,7 +228,13 @@
+@@ -228,7 +228,13 @@ namespace RT64 {
          const float maxScale = (scaleX > scaleY) ? scaleX : scaleY;
          const float relativeScale = (fillMode == UserConfiguration::PresentFillMode::Crop) ? maxScale : minScale;
  
@@ -1908,3 +3453,27 @@ diff --git a/src/render/rt64_vi_renderer.cpp b/src/render/rt64_vi_renderer.cpp
      }
  
      void VIRenderer::render(const RenderParams &p) {
+@@ -270,6 +276,12 @@ namespace RT64 {
+         pushConstants.divotFilter = p.divotFilter ? 1u : 0u;   // BAR seam fix: N64 VI divot median
+         pushConstants.divotThreshold = p.divotThreshold;
+ 
++        // The rows before the VI's origin, which a console never shows, in the texture's coordinates: the shader draws them
++        // as the origin's row (VIRenderer::RenderParams::rowsBeforeOrigin).
++        const uint32_t viFbHeight = p.vi->fbSize().y;
++        const float originTop = (viFbHeight > p.rowsBeforeOrigin) ? (float(p.rowsBeforeOrigin) / float(viFbHeight)) : 0.0f;
++        pushConstants.upperLeft = { 0.0f, originTop * pushConstants.videoResolution.y / pushConstants.textureResolution.y };
++
+         p.commandList->setPipeline(shader->pipeline.get());
+         p.commandList->setGraphicsPipelineLayout(shader->pipelineLayout.get());
+         p.commandList->setGraphicsDescriptorSet(descriptorSet->get(), 0);
+@@ -292,7 +304,9 @@ namespace RT64 {
+         // on the screen. To work around that, the viewport the buffer will be drawn in will be expanded so only
+         // the region of interest is rendered. A scissor will cut it off correctly according to the coordinates
+         // specified by the VI.
+-        const hlslpp::float2 sdSize = removeBlackBorders ? hlslpp::float2(vi.fbSize()) : hlslpp::float2(320.0f, 240.0f);
++        // Without the borders, SD space is the framebuffer as the TV shows it: its width times the shape of its pixels
++        // (VI::pixelAspect()), so a 512x240 one is presented at 4:3.
++        const hlslpp::float2 sdSize = removeBlackBorders ? hlslpp::float2(float(vi.fbSize().x) * vi.pixelAspect(), float(vi.fbSize().y)) : hlslpp::float2(320.0f, 240.0f);
+         const hlslpp::float2 hdSize = computeHDSize(sdSize, resolutionScale, downsamplingScale);
+         const hlslpp::float2 windowSize = { float(swapChain->getWidth()), float(swapChain->getHeight()) };
+ 
